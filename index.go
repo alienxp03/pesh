@@ -13,12 +13,13 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	_ "modernc.org/sqlite"
 )
+
+const indexVersion = 3
 
 const schema = `
 CREATE TABLE IF NOT EXISTS sessions (
@@ -30,20 +31,29 @@ CREATE INDEX IF NOT EXISTS session_folder ON sessions(cwd, mtime DESC);
 CREATE TABLE IF NOT EXISTS messages (
  id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS message_session ON messages(session_id, id);
-CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(text, content='messages', content_rowid='id', tokenize='trigram');
+CREATE INDEX IF NOT EXISTS message_session ON messages(session_id, id);`
+
+const compressedSearchSchema = `
+DROP TRIGGER IF EXISTS message_add;
+DROP TRIGGER IF EXISTS message_remove;
+DROP TABLE IF EXISTS search;
+CREATE VIEW message_text AS SELECT id,session_id,role,sent_at,
+ CASE WHEN typeof(text)='blob' THEN pesh_unpack(text) ELSE text END AS text FROM messages;
+CREATE VIRTUAL TABLE search USING fts5(text, content='message_text', content_rowid='id', tokenize='trigram');
 CREATE TRIGGER IF NOT EXISTS message_add AFTER INSERT ON messages BEGIN
- INSERT INTO search(rowid,text) VALUES(new.id,new.text);
+ INSERT INTO search(rowid,text) VALUES(new.id,CASE WHEN typeof(new.text)='blob' THEN pesh_unpack(new.text) ELSE new.text END);
 END;
 CREATE TRIGGER IF NOT EXISTS message_remove AFTER DELETE ON messages BEGIN
- INSERT INTO search(search,rowid,text) VALUES('delete',old.id,old.text);
-END;`
+ INSERT INTO search(search,rowid,text) VALUES('delete',old.id,CASE WHEN typeof(old.text)='blob' THEN pesh_unpack(old.text) ELSE old.text END);
+END;
+INSERT INTO search(search) VALUES('rebuild');`
 
 type session struct {
 	ID               int64
 	Path, CWD, Title string
 	Modified         time.Time
 	hasMessageTimes  bool
+	hasSubagentMatch bool
 }
 
 type stamp struct{ mtime, size int64 }
@@ -52,8 +62,8 @@ type indexedFile struct {
 	hasMessageTimes bool
 }
 type sessionFile struct {
-	path  string
-	stamp stamp
+	path, parent string
+	stamp        stamp
 }
 type message struct {
 	role, text string
@@ -66,7 +76,10 @@ type progress struct {
 	err      error
 }
 
-func openIndex(path string) (*sql.DB, error) {
+func openIndex(ctx context.Context, path string) (*sql.DB, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, err
@@ -80,8 +93,8 @@ func openIndex(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(4)
-	if _, err = db.Exec(`PRAGMA journal_mode=WAL;`); err == nil {
-		err = setupSchema(db)
+	if _, err = db.ExecContext(ctx, `PRAGMA journal_mode=WAL;`); err == nil {
+		err = setupSchema(ctx, db)
 	}
 	if err != nil {
 		db.Close()
@@ -90,15 +103,14 @@ func openIndex(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-func setupSchema(db *sql.DB) error {
+func setupSchema(ctx context.Context, db *sql.DB) error {
 	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if version == 1 {
+	if version == indexVersion {
 		return nil
 	}
-	ctx := context.Background()
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
@@ -107,17 +119,37 @@ func setupSchema(db *sql.DB) error {
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return err
 	}
-	defer conn.ExecContext(ctx, `ROLLBACK`)
-	if _, err := conn.ExecContext(ctx, schema); err != nil {
+	defer conn.ExecContext(context.Background(), `ROLLBACK`)
+	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+	if version > indexVersion {
+		return fmt.Errorf("unsupported cache version %d", version)
+	}
+	if _, err := conn.ExecContext(ctx, schema); err != nil {
 		return err
 	}
 	if version == 0 {
 		if _, err := conn.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN sent_at INTEGER NOT NULL DEFAULT 0;
-		 ALTER TABLE sessions ADD COLUMN has_message_times INTEGER NOT NULL DEFAULT 0;
-		 PRAGMA user_version=1;`); err != nil {
+		 ALTER TABLE sessions ADD COLUMN has_message_times INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return err
+		}
+	}
+	if version < 2 {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN parent_id INTEGER;
+		 CREATE INDEX session_parent ON sessions(parent_id) WHERE parent_id IS NOT NULL;`); err != nil {
+			return err
+		}
+	}
+	if version < indexVersion {
+		if _, err := conn.ExecContext(ctx, `UPDATE messages SET text=pesh_pack(CAST(text AS BLOB))
+		 WHERE length(CAST(text AS BLOB))>=?`, minCompressedText); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, compressedSearchSchema); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", indexVersion)); err != nil {
 			return err
 		}
 	}
@@ -126,51 +158,29 @@ func setupSchema(db *sql.DB) error {
 }
 
 func sessionFiles(root, cwd string) ([]sessionFile, error) {
-	var files []sessionFile
-	add := func(path string, entry fs.DirEntry) error {
-		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".jsonl" {
-			return nil
-		}
-		info, err := entry.Info()
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		files = append(files, sessionFile{path, stamp{info.ModTime().UnixNano(), info.Size()}})
-		return nil
+	entries, err := readSessionDir(root)
+	if err != nil {
+		return nil, err
 	}
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+	files, children, err := scanSessionDir(root, entries)
 	if err != nil {
 		return nil, err
 	}
 	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "--") || !strings.HasSuffix(entry.Name(), "--") {
+			continue
+		}
 		path := filepath.Join(root, entry.Name())
-		if !entry.IsDir() {
-			if err := add(path, entry); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if !strings.HasPrefix(entry.Name(), "--") || !strings.HasSuffix(entry.Name(), "--") {
-			continue
-		}
-		children, err := os.ReadDir(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+		entries, err := readSessionDir(path)
 		if err != nil {
 			return nil, err
 		}
-		for _, child := range children {
-			if err := add(filepath.Join(path, child.Name()), child); err != nil {
-				return nil, err
-			}
+		parents, runs, err := scanSessionDir(path, entries)
+		if err != nil {
+			return nil, err
 		}
+		files = append(files, parents...)
+		children = append(children, runs...)
 	}
 	current := "--" + strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(strings.TrimPrefix(cwd, "/")) + "--"
 	sort.Slice(files, func(i, j int) bool {
@@ -181,6 +191,88 @@ func sessionFiles(root, cwd string) ([]sessionFile, error) {
 		}
 		return a.stamp.mtime > b.stamp.mtime
 	})
+	// A child can be indexed only after its parent has a row in the cache.
+	return append(files, children...), nil
+}
+
+func readSessionDir(path string) ([]fs.DirEntry, error) {
+	entries, err := os.ReadDir(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return entries, err
+}
+
+func scanSessionDir(dir string, entries []fs.DirEntry) (parents, children []sessionFile, err error) {
+	// Look for siblings by name so a normal session costs no extra filesystem calls.
+	dirs := map[string]bool{}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			dirs[entry.Name()] = true
+		}
+	}
+	for _, entry := range entries {
+		stem, jsonl := strings.CutSuffix(entry.Name(), ".jsonl")
+		if !jsonl || !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		path := filepath.Join(dir, entry.Name())
+		parents = append(parents, sessionFile{path: path, stamp: stamp{info.ModTime().UnixNano(), info.Size()}})
+		if dirs[stem] {
+			runs, err := subagentFiles(filepath.Join(dir, stem), path)
+			if err != nil {
+				return nil, nil, err
+			}
+			children = append(children, runs...)
+		}
+	}
+	return parents, children, nil
+}
+
+// pi-subagents stores a child at <parent stem>/<run ID>/run-N/session.jsonl.
+func subagentFiles(dir, parent string) ([]sessionFile, error) {
+	runs, err := readSessionDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []sessionFile
+	for _, run := range runs {
+		if !run.IsDir() {
+			continue
+		}
+		runDir := filepath.Join(dir, run.Name())
+		tasks, err := readSessionDir(runDir)
+		if err != nil {
+			return nil, err
+		}
+		for _, task := range tasks {
+			index, found := strings.CutPrefix(task.Name(), "run-")
+			if !task.IsDir() || !found {
+				continue
+			}
+			if _, err := strconv.ParseUint(index, 10, 64); err != nil {
+				continue
+			}
+			path := filepath.Join(runDir, task.Name(), "session.jsonl")
+			info, err := os.Lstat(path)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if info.Mode().IsRegular() {
+				files = append(files, sessionFile{path: path, parent: parent, stamp: stamp{info.ModTime().UnixNano(), info.Size()}})
+			}
+		}
+	}
 	return files, nil
 }
 
@@ -335,9 +427,13 @@ func updateSession(ctx context.Context, db *sql.DB, file sessionFile, backfill b
 	}
 	defer tx.Rollback()
 	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO sessions(path,cwd,title,mtime,size,has_message_times) VALUES(?,?,?,?,?,1)
- ON CONFLICT(path) DO UPDATE SET cwd=excluded.cwd,title=excluded.title,mtime=excluded.mtime,size=excluded.size,has_message_times=1
- WHERE excluded.mtime >= sessions.mtime RETURNING id`, file.path, cwd, title, file.stamp.mtime, file.stamp.size).Scan(&id)
+	err = tx.QueryRowContext(ctx, `INSERT INTO sessions(path,cwd,title,mtime,size,has_message_times,parent_id)
+ SELECT ?,?,?,?,?,1,p.id FROM (SELECT 1) LEFT JOIN sessions p ON p.path=? AND p.parent_id IS NULL
+ WHERE ?='' OR p.id IS NOT NULL
+ ON CONFLICT(path) DO UPDATE SET cwd=excluded.cwd,title=excluded.title,mtime=excluded.mtime,size=excluded.size,
+ has_message_times=1,parent_id=excluded.parent_id
+ WHERE excluded.mtime >= sessions.mtime RETURNING id`,
+		file.path, cwd, title, file.stamp.mtime, file.stamp.size, file.parent, file.parent).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -353,7 +449,11 @@ func updateSession(ctx context.Context, db *sql.DB, file sessionFile, backfill b
 	}
 	defer stmt.Close()
 	for _, msg := range messages {
-		if _, err := stmt.ExecContext(ctx, id, msg.role, msg.text, msg.sentAt); err != nil {
+		packed, err := packText(msg.text)
+		if err != nil {
+			return false, err
+		}
+		if _, err := stmt.ExecContext(ctx, id, msg.role, packed, msg.sentAt); err != nil {
 			return false, err
 		}
 	}
@@ -420,10 +520,11 @@ func deleteSession(ctx context.Context, db *sql.DB, path string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id=(SELECT id FROM sessions WHERE path=?)`, path); err != nil {
+	const sessionAndChildren = `path=? OR parent_id=(SELECT id FROM sessions WHERE path=?)`
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE `+sessionAndChildren+`)`, path, path); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE path=?`, path); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE `+sessionAndChildren, path, path); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -524,20 +625,23 @@ func searchSessions(ctx context.Context, db *sql.DB, cwd, query string) ([]sessi
 	if shortQuery(query) {
 		return nil, nil
 	}
-	sqlText := `SELECT s.id,s.path,s.cwd,s.title,s.mtime,s.has_message_times FROM sessions s`
+	const columns = `s.id,s.path,s.cwd,s.title,s.mtime,s.has_message_times`
+	sqlText := `SELECT ` + columns + `,0 FROM sessions s WHERE s.parent_id IS NULL`
 	var args []any
-	var where []string
 	if query != "" {
-		sqlText += ` JOIN messages m ON m.session_id=s.id JOIN search ON search.rowid=m.id`
-		where = append(where, `search MATCH ?`)
+		// Group matching messages by transcript before joining them to the parent.
+		sqlText = `WITH sources AS (
+		 SELECT m.session_id FROM search JOIN messages m ON m.id=search.rowid
+		 WHERE search MATCH ? GROUP BY m.session_id
+		)
+		SELECT ` + columns + `,max(source.parent_id IS NOT NULL)
+		 FROM sources JOIN sessions source ON source.id=sources.session_id
+		 JOIN sessions s ON s.id=coalesce(source.parent_id,source.id) WHERE 1`
 		args = append(args, matchPhrase(query))
 	}
 	if cwd != "" {
-		where = append(where, `s.cwd=?`)
+		sqlText += ` AND s.cwd=?`
 		args = append(args, cwd)
-	}
-	if len(where) > 0 {
-		sqlText += ` WHERE ` + strings.Join(where, ` AND `)
 	}
 	if query != "" {
 		sqlText += ` GROUP BY s.id`
@@ -552,7 +656,7 @@ func searchSessions(ctx context.Context, db *sql.DB, cwd, query string) ([]sessi
 	for rows.Next() {
 		var s session
 		var mtime int64
-		if err := rows.Scan(&s.ID, &s.Path, &s.CWD, &s.Title, &mtime, &s.hasMessageTimes); err != nil {
+		if err := rows.Scan(&s.ID, &s.Path, &s.CWD, &s.Title, &mtime, &s.hasMessageTimes, &s.hasSubagentMatch); err != nil {
 			return nil, err
 		}
 		s.Modified = time.Unix(0, mtime)
@@ -567,19 +671,77 @@ const (
 )
 
 type transcript struct {
-	messages     []message
-	matchedTitle string
-	best         int // index of the best conversation match, or -1
+	messages      []message
+	matchedTitle  string
+	best          int // index of the best conversation match, or -1
+	onlySubagents bool
 }
 
 func previewSession(ctx context.Context, db *sql.DB, id int64, query string) (transcript, error) {
-	out := transcript{best: -1}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return transcript{}, err
+	}
+	defer tx.Rollback()
+	out, err := readTranscript(ctx, tx, id, query)
+	if err != nil || query == "" {
+		return out, err
+	}
+	return appendSubagentMatches(ctx, tx, id, query, out)
+}
+
+func appendSubagentMatches(ctx context.Context, tx *sql.Tx, id int64, query string, out transcript) (transcript, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,title FROM sessions WHERE parent_id=? ORDER BY mtime DESC,id DESC`, id)
 	if err != nil {
 		return out, err
 	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT id,role,text,sent_at FROM messages WHERE session_id=? ORDER BY id`, id)
+	children, err := scanSubagentTranscripts(rows)
+	if err != nil {
+		return out, err
+	}
+	parentMatched := out.best >= 0 || out.matchedTitle != ""
+	for _, child := range children {
+		data, err := readTranscript(ctx, tx, child.id, query)
+		if err != nil {
+			return out, err
+		}
+		if data.best < 0 && data.matchedTitle == "" {
+			continue
+		}
+		if !parentMatched && !out.onlySubagents {
+			out.messages = nil
+			out.onlySubagents = true
+		}
+		if out.best < 0 {
+			out.best = len(out.messages) + data.best + 1
+		}
+		out.messages = append(out.messages, message{role: "subagent", text: child.title, marked: data.matchedTitle})
+		out.messages = append(out.messages, data.messages...)
+	}
+	return out, nil
+}
+
+type subagentTranscript struct {
+	id    int64
+	title string
+}
+
+func scanSubagentTranscripts(rows *sql.Rows) ([]subagentTranscript, error) {
+	defer rows.Close()
+	var children []subagentTranscript
+	for rows.Next() {
+		var child subagentTranscript
+		if err := rows.Scan(&child.id, &child.title); err != nil {
+			return nil, err
+		}
+		children = append(children, child)
+	}
+	return children, rows.Err()
+}
+
+func readTranscript(ctx context.Context, tx *sql.Tx, id int64, query string) (transcript, error) {
+	out := transcript{best: -1}
+	rows, err := tx.QueryContext(ctx, `SELECT id,role,text,sent_at FROM message_text WHERE session_id=? ORDER BY id`, id)
 	if err != nil {
 		return out, err
 	}
@@ -609,10 +771,9 @@ func previewSession(ctx context.Context, db *sql.DB, id int64, query string) (tr
 	if first == 0 || query == "" {
 		return out, nil
 	}
-	// Each session occupies a contiguous run of message IDs. Give FTS that
-	// range so a common query need not highlight rows in other sessions.
+	// Run FTS once over the transcript's rowid range instead of once per message.
 	hits, err := tx.QueryContext(ctx, `SELECT search.rowid,highlight(search,0,?,?) FROM search
-	 JOIN messages m ON m.id=search.rowid WHERE search MATCH ? AND search.rowid BETWEEN ? AND ?
+	 CROSS JOIN messages m ON m.id=search.rowid WHERE search MATCH ? AND search.rowid BETWEEN ? AND ?
 	 AND m.session_id=? ORDER BY rank,search.rowid`, matchOpen, matchClose, matchPhrase(query), first, last, id)
 	if err != nil {
 		return out, err
@@ -642,6 +803,8 @@ func messageLabel(role string) string {
 		return "You"
 	case "assistant":
 		return "Pi"
+	case "subagent":
+		return "Match in subagent run"
 	default:
 		return "Session name"
 	}

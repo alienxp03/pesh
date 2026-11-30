@@ -42,6 +42,7 @@ The picker opens in Normal mode. Press `/` to search, `Enter` to apply the query
 
 - **Scope:** Current folder matches the exact directory. Global groups sessions by Git project, including its worktrees, or by folder outside Git. Results show the 100 newest matches.
 - **Search:** Case-insensitive substring search across session names, prompts, and replies. Tool output and internal reasoning are not indexed.
+- **Subagent runs:** Search includes transcripts saved by `pi-subagents` under a parent session. A child match shows its transcript in the parent's preview. The parent uses one result row, and Enter resumes the parent.
 - **Preview:** A full conversation with lightweight Markdown and highlighted matches. Search finds text in the original messages, including link destinations. The details panel shows the selected session's project, folder, last modified time, and ID.
 
 ## Session data and cache
@@ -49,6 +50,8 @@ The picker opens in Normal mode. Press `/` to search, `Enter` to apply the query
 `pesh` reads `~/.pi/agent/sessions` by default. It respects `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` and never edits Pi's session files.
 
 Results can be incomplete while **Indexing…** is visible. After the first pass, only changed session files are reprocessed. The local SQLite cache contains conversation text. To clear it, close `pesh` and remove the `pesh` folder under `~/Library/Caches` on macOS (or under `$XDG_CACHE_HOME` if set). The next run rebuilds it.
+
+The current cache compresses message text when this saves space. The first launch can take longer while pesh copies and upgrades an existing cache. Older builds can continue to use their `index-v1-*.sqlite` files.
 
 ## Development
 

@@ -316,7 +316,7 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if s.Modified.Equal(selected.Modified) {
 					m.keepSelectionVisible()
 					var reload tea.Cmd
-					if s.hasMessageTimes != selected.hasMessageTimes {
+					if s.hasMessageTimes != selected.hasMessageTimes || s.hasSubagentMatch || selected.hasSubagentMatch {
 						reload = m.loadPreview(false)
 					}
 					return m, tea.Batch(reload, m.loadProjects(), m.loadSessionID())

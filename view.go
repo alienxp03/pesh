@@ -411,6 +411,14 @@ func (m *picker) renderPreview(g geometry, t theme) []string {
 	if m.pending || len(m.rows) == 0 {
 		return panel(t.border, t.conversation, label, g.previewWidth, g.previewHeight, []string{t.muted.Render("Select a session to preview")})
 	}
+	subagentMatch := m.preview.onlySubagents ||
+		(m.preview.firstSubagentMatch > 0 && m.matchCursor+1 >= m.preview.firstSubagentMatch)
+	if subagentMatch {
+		label = "Match in subagent run"
+		if ansi.StringWidth(label) > g.previewWidth-6 {
+			label = "Subagent"
+		}
+	}
 	var head []string
 	if g.previewHeaderRows() > 0 {
 		row := m.rows[m.cursor]
@@ -453,7 +461,12 @@ func (m *picker) renderPreview(g geometry, t theme) []string {
 	if count := len(m.preview.matches); count > 0 {
 		counter := fmt.Sprintf("%d/%d", min(m.matchCursor, count-1)+1, count)
 		label += " · " + counter + " matches"
-		if ansi.StringWidth(label) > g.previewWidth-6 {
+		if subagentMatch && ansi.StringWidth(label) > g.previewWidth-6 {
+			label = "Subagent · " + counter
+			if ansi.StringWidth(label) > g.previewWidth-6 {
+				label = "Subagent"
+			}
+		} else if ansi.StringWidth(label) > g.previewWidth-6 {
 			label = counter + " matches"
 		}
 		if ansi.StringWidth(label) > g.previewWidth-6 {
@@ -466,13 +479,15 @@ func (m *picker) renderPreview(g geometry, t theme) []string {
 }
 
 type previewFrame struct {
-	lines      []string
-	footers    []messageRows
-	title      string
-	anchor     int   // display line to jump to, or -1 for the end
-	matches    []int // one row per occurrence; -1 means the pinned session title
-	bestMatch  int
-	matchLines map[int]matchLine
+	lines              []string
+	footers            []messageRows
+	title              string
+	anchor             int   // display line to jump to, or -1 for the end
+	matches            []int // one row per occurrence; -1 means the pinned session title
+	bestMatch          int
+	matchLines         map[int]matchLine
+	onlySubagents      bool
+	firstSubagentMatch int // one-based, or zero when no child matches
 }
 
 type matchLine struct {
@@ -484,7 +499,7 @@ type messageRows struct{ first, last int }
 
 // Wrap once in the preview command; drawing and scrolling only read visible lines.
 func layoutTranscript(ctx context.Context, data transcript, query string, width int, t theme, cache *markdownCache) previewFrame {
-	frame := previewFrame{anchor: -1, bestMatch: -1}
+	frame := previewFrame{anchor: -1, bestMatch: -1, onlySubagents: data.onlySubagents}
 	if query != "" {
 		frame.anchor = 0
 	}
@@ -498,6 +513,9 @@ func layoutTranscript(ctx context.Context, data transcript, query string, width 
 	for i, msg := range data.messages {
 		if ctx.Err() != nil {
 			return frame
+		}
+		if msg.role == "subagent" && frame.firstSubagentMatch == 0 {
+			frame.firstSubagentMatch = len(frame.matches) + 1
 		}
 		if i > 0 {
 			frame.lines = append(frame.lines, "")

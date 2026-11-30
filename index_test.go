@@ -11,6 +11,15 @@ import (
 	"time"
 )
 
+const legacySchema = schema + `
+CREATE VIRTUAL TABLE search USING fts5(text, content='messages', content_rowid='id', tokenize='trigram');
+CREATE TRIGGER message_add AFTER INSERT ON messages BEGIN
+ INSERT INTO search(rowid,text) VALUES(new.id,new.text);
+END;
+CREATE TRIGGER message_remove AFTER DELETE ON messages BEGIN
+ INSERT INTO search(search,rowid,text) VALUES('delete',old.id,old.text);
+END;`
+
 func writeSession(t *testing.T, path, cwd, name, prompt, reply string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -41,7 +50,7 @@ func writeSession(t *testing.T, path, cwd, name, prompt, reply string) {
 func TestIndexSearchAndRefresh(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	db, err := openIndex(filepath.Join(tmp, "index.sqlite"))
+	db, err := openIndex(ctx, filepath.Join(tmp, "index.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,6 +127,108 @@ func TestIndexSearchAndRefresh(t *testing.T) {
 	}
 }
 
+func TestSubagentSearch(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	db, err := openIndex(ctx, filepath.Join(root, "index.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cwd := filepath.Join(root, "repo")
+	childCWD := filepath.Join(cwd, "worktree")
+	project := filepath.Join(root, "--repo--")
+	parent := filepath.Join(project, "parent.jsonl")
+	child := filepath.Join(project, "parent", "job", "run-0", "session.jsonl")
+	sibling := filepath.Join(project, "parent", "job", "run-1", "session.jsonl")
+	writeSession(t, parent, cwd, "Parent session", "Original request", "shared result")
+	writeSession(t, child, childCWD, "Child report", "Delegated request", "unique result and shared result"+strings.Repeat(" with an explanation", 30))
+	writeSession(t, sibling, cwd, "Follow-up report", "Another task", "second unique result")
+	writeSession(t, filepath.Join(project, "parent", "job", "archive", "session.jsonl"), cwd, "Backup", "Ignored", "ignored archive")
+	writeSession(t, filepath.Join(project, "orphan", "job", "run-0", "session.jsonl"), cwd, "Orphan", "Ignored", "ignored orphan")
+	flat := filepath.Join(root, "flat.jsonl")
+	writeSession(t, flat, cwd, "Flat session", "Original request", "main transcript")
+	writeSession(t, filepath.Join(root, "flat", "job", "run-0", "session.jsonl"), childCWD, "Flat child", "Delegated", "flat child hit")
+
+	sync := func() {
+		t.Helper()
+		if err := syncIndex(ctx, db, root, cwd, func(bool) {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	search := func(scope, query string) []session {
+		t.Helper()
+		rows, err := searchSessions(ctx, db, scope, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	preview := func(row session, query string) transcript {
+		t.Helper()
+		data, err := previewSession(ctx, db, row.ID, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	sync()
+	if rows := search("", ""); len(rows) != 2 || rows[0].hasSubagentMatch || rows[1].hasSubagentMatch {
+		t.Fatalf("recent sessions: %+v", rows)
+	}
+	if rows := search(cwd, "flat child hit"); len(rows) != 1 || rows[0].Path != flat {
+		t.Fatalf("flat parent search: %+v", rows)
+	}
+	if rows := search(childCWD, "unique result"); len(rows) != 0 {
+		t.Fatalf("child should inherit the parent's search scope: %+v", rows)
+	}
+	rows := search(cwd, "unique result")
+	if len(rows) != 1 || rows[0].Path != parent || !rows[0].hasSubagentMatch {
+		t.Fatalf("children should share one parent result: %+v", rows)
+	}
+	data := preview(rows[0], "unique result")
+	frame := layoutTranscript(ctx, data, "unique result", 80, pickerTheme(true), nil)
+	if !frame.onlySubagents || len(frame.matches) != 2 || frame.bestMatch < 0 ||
+		!strings.Contains(strings.Join(frame.lines, "\n"), "Match in subagent run") {
+		t.Fatalf("child-only preview: %+v", data)
+	}
+	if data := preview(rows[0], "Child report"); data.best != 0 || !data.onlySubagents ||
+		data.messages[0].marked != matchOpen+"Child report"+matchClose {
+		t.Fatalf("child title match: %+v", data)
+	}
+	data = preview(rows[0], "shared result")
+	frame = layoutTranscript(ctx, data, "shared result", 80, pickerTheme(true), nil)
+	if frame.onlySubagents || frame.bestMatch != 0 || frame.firstSubagentMatch != 2 ||
+		len(frame.matches) != 2 || len(data.messages) != 5 || data.messages[4].marked == "" {
+		t.Fatalf("parent and child preview: %+v", data)
+	}
+	if rows := search("", "ignored"); len(rows) != 0 {
+		t.Fatalf("unexpected nested files: %+v", rows)
+	}
+
+	writeSession(t, child, childCWD, "Child report", "Delegated request", "replacement after refresh")
+	sync()
+	if rows := search(cwd, "replacement after refresh"); len(rows) != 1 || rows[0].Path != parent {
+		t.Fatalf("updated child result: %+v", rows)
+	}
+	if err := os.Remove(sibling); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	if rows := search(cwd, "unique result"); len(rows) != 0 {
+		t.Fatalf("stale child results: %+v", rows)
+	}
+	if err := os.Remove(parent); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	var remaining int
+	if err := db.QueryRow(`SELECT count(*) FROM sessions WHERE path=?`, child).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("orphaned child in index: %d, %v", remaining, err)
+	}
+}
+
 func TestMessageTimesBackfillPreservesSearchRows(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -139,7 +250,7 @@ func TestMessageTimesBackfillPreservesSearchRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := legacy.Exec(schema); err != nil {
+	if _, err := legacy.Exec(legacySchema); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := legacy.Exec(`INSERT INTO sessions(id,path,cwd,title,mtime,size) VALUES(1,?,'/demo',?,?,?)`, path, user, st.ModTime().UnixNano(), st.Size()); err != nil {
@@ -151,7 +262,7 @@ func TestMessageTimesBackfillPreservesSearchRows(t *testing.T) {
 	if err := legacy.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := openIndex(dbPath)
+	db, err := openIndex(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,6 +285,61 @@ func TestMessageTimesBackfillPreservesSearchRows(t *testing.T) {
 	}
 	if err := syncIndex(ctx, db, root, "/demo", func(bool) { t.Error("already migrated session was processed again") }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCompressedCacheUpgrade(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	oldPath, newPath := filepath.Join(dir, "old.sqlite"), filepath.Join(dir, "new.sqlite")
+	legacy, err := sql.Open("sqlite", oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if _, err := legacy.Exec(`PRAGMA journal_mode=WAL;` + legacySchema + `
+		ALTER TABLE messages ADD COLUMN sent_at INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE sessions ADD COLUMN has_message_times INTEGER NOT NULL DEFAULT 0;
+		PRAGMA user_version=1;`); err != nil {
+		t.Fatal(err)
+	}
+	const prompt = "A plain prompt"
+	long := strings.Repeat("The Žluťoučký horse ate apples. ", 25) + "100% ready"
+	if _, err := legacy.Exec(`INSERT INTO sessions(id,path,cwd,title,mtime,size,has_message_times) VALUES(12,'/demo/session.jsonl','/demo','Legacy',1,1,1);
+		INSERT INTO messages(id,session_id,role,text,sent_at) VALUES(51,12,'user',?,123),(72,12,'assistant',?,456)`, prompt, long); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openUserIndex(ctx, newPath, oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != indexVersion {
+		t.Fatalf("new cache version %d, %v", version, err)
+	}
+	var plain, compressed string
+	if err := db.QueryRow(`SELECT typeof(a.text),typeof(b.text) FROM messages a,messages b WHERE a.id=51 AND b.id=72`).Scan(&plain, &compressed); err != nil ||
+		plain != "text" || compressed != "blob" {
+		t.Fatalf("message storage %q/%q, %v", plain, compressed, err)
+	}
+	rows, err := searchSessions(ctx, db, "/demo", "žluťoučký")
+	if err != nil || len(rows) != 1 || rows[0].ID != 12 {
+		t.Fatalf("Unicode search %+v, %v", rows, err)
+	}
+	data, err := previewSession(ctx, db, 12, "100%")
+	if err != nil || len(data.messages) != 2 || data.messages[0].text != prompt ||
+		data.messages[1].text != long || data.messages[1].sentAt != 456 ||
+		!strings.Contains(data.messages[1].marked, matchOpen+"100%"+matchClose) {
+		t.Fatalf("migrated preview %+v, %v", data, err)
+	}
+	if err := legacy.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("old cache version %d, %v", version, err)
+	}
+	var legacyText string
+	if err := legacy.QueryRow(`SELECT highlight(search,0,'<','>') FROM search WHERE search MATCH '"100%"'`).Scan(&legacyText); err != nil ||
+		!strings.HasSuffix(legacyText, "<100%> ready") {
+		t.Fatalf("old cache search unavailable: %v", err)
 	}
 }
 

@@ -131,19 +131,18 @@ func TestRenderOptionalTranscript(t *testing.T) {
 	if os.Getenv("PESH_BENCH_REAL") != "1" {
 		t.Skip("uses a local private cache")
 	}
-	root, cachePath, err := paths()
+	_, cachePath, legacy, err := paths()
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = root
-	db, err := openIndex(cachePath)
+	db, err := openUserIndex(context.Background(), cachePath, legacy)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	var id int64
 	var size int
-	if err := db.QueryRow(`SELECT session_id,sum(length(cast(text as blob))) AS b FROM messages WHERE role!='title' GROUP BY session_id ORDER BY b DESC LIMIT 1`).Scan(&id, &size); err != nil {
+	if err := db.QueryRow(`SELECT session_id,sum(length(cast(text as blob))) AS b FROM message_text WHERE role!='title' GROUP BY session_id ORDER BY b DESC LIMIT 1`).Scan(&id, &size); err != nil {
 		t.Fatal(err)
 	}
 	data, err := previewSession(context.Background(), db, id, "")

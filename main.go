@@ -13,10 +13,10 @@ import (
 
 var version = "0.1.0"
 
-func paths() (root, cache string, err error) {
+func paths() (root, cache, legacy string, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	root = os.Getenv("PI_CODING_AGENT_SESSION_DIR")
 	if root == "" {
@@ -28,18 +28,20 @@ func paths() (root, cache string, err error) {
 	}
 	root, err = filepath.Abs(root)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	cache = os.Getenv("XDG_CACHE_HOME")
 	if cache == "" {
 		cache, err = os.UserCacheDir()
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 	}
 	digest := sha256.Sum256([]byte(root))
-	cache = filepath.Join(cache, "pesh", fmt.Sprintf("index-v1-%x.sqlite", digest[:12]))
-	return root, cache, nil
+	dir := filepath.Join(cache, "pesh")
+	cache = filepath.Join(dir, fmt.Sprintf("index-v%d-%x.sqlite", indexVersion, digest[:12]))
+	legacy = filepath.Join(dir, fmt.Sprintf("index-v1-%x.sqlite", digest[:12]))
+	return root, cache, legacy, nil
 }
 
 func run() error {
@@ -60,20 +62,23 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	root, cache, err := paths()
+	root, cache, legacy, err := paths()
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(cache), 0700); err != nil {
 		return err
 	}
-	db, err := openIndex(cache)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+	db, err := openUserIndex(ctx, cache, legacy)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return fmt.Errorf("open search index: %w", err)
 	}
 	defer db.Close()
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
 	var state atomic.Pointer[progress]
 	state.Store(&progress{busy: true})
 	done := make(chan struct{})
