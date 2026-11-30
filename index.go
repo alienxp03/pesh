@@ -1,0 +1,648 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	_ "modernc.org/sqlite"
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS sessions (
+ id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, cwd TEXT NOT NULL, title TEXT NOT NULL,
+ mtime INTEGER NOT NULL, size INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_time ON sessions(mtime DESC);
+CREATE INDEX IF NOT EXISTS session_folder ON sessions(cwd, mtime DESC);
+CREATE TABLE IF NOT EXISTS messages (
+ id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS message_session ON messages(session_id, id);
+CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(text, content='messages', content_rowid='id', tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS message_add AFTER INSERT ON messages BEGIN
+ INSERT INTO search(rowid,text) VALUES(new.id,new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS message_remove AFTER DELETE ON messages BEGIN
+ INSERT INTO search(search,rowid,text) VALUES('delete',old.id,old.text);
+END;`
+
+type session struct {
+	ID               int64
+	Path, CWD, Title string
+	Modified         time.Time
+	hasMessageTimes  bool
+}
+
+type stamp struct{ mtime, size int64 }
+type indexedFile struct {
+	stamp
+	hasMessageTimes bool
+}
+type sessionFile struct {
+	path  string
+	stamp stamp
+}
+type message struct {
+	role, text string
+	marked     string // FTS highlight markers, separate from Markdown source
+	sentAt     int64
+}
+type progress struct {
+	busy     bool
+	revision uint64
+	err      error
+}
+
+func openIndex(path string) (*sql.DB, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=busy_timeout(3000)"}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(4)
+	if _, err = db.Exec(`PRAGMA journal_mode=WAL;`); err == nil {
+		err = setupSchema(db)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func setupSchema(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version == 1 {
+		return nil
+	}
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	defer conn.ExecContext(ctx, `ROLLBACK`)
+	if _, err := conn.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version == 0 {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN sent_at INTEGER NOT NULL DEFAULT 0;
+		 ALTER TABLE sessions ADD COLUMN has_message_times INTEGER NOT NULL DEFAULT 0;
+		 PRAGMA user_version=1;`); err != nil {
+			return err
+		}
+	}
+	_, err = conn.ExecContext(ctx, `COMMIT`)
+	return err
+}
+
+func sessionFiles(root, cwd string) ([]sessionFile, error) {
+	var files []sessionFile
+	add := func(path string, entry fs.DirEntry) error {
+		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".jsonl" {
+			return nil
+		}
+		info, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		files = append(files, sessionFile{path, stamp{info.ModTime().UnixNano(), info.Size()}})
+		return nil
+	}
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		path := filepath.Join(root, entry.Name())
+		if !entry.IsDir() {
+			if err := add(path, entry); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if !strings.HasPrefix(entry.Name(), "--") || !strings.HasSuffix(entry.Name(), "--") {
+			continue
+		}
+		children, err := os.ReadDir(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, child := range children {
+			if err := add(filepath.Join(path, child.Name()), child); err != nil {
+				return nil, err
+			}
+		}
+	}
+	current := "--" + strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(strings.TrimPrefix(cwd, "/")) + "--"
+	sort.Slice(files, func(i, j int) bool {
+		a, b := files[i], files[j]
+		ac, bc := filepath.Base(filepath.Dir(a.path)) == current, filepath.Base(filepath.Dir(b.path)) == current
+		if ac != bc {
+			return ac
+		}
+		return a.stamp.mtime > b.stamp.mtime
+	})
+	return files, nil
+}
+
+func parseSession(ctx context.Context, source io.Reader) (cwd, title string, messages []message, err error) {
+	r := bufio.NewReaderSize(source, 64*1024)
+	var first string
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", "", nil, err
+		}
+		line, readErr := r.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return "", "", nil, readErr
+		}
+		if len(line) > 0 {
+			var entry struct {
+				Type, CWD, Name string
+				Timestamp       json.RawMessage
+				Message         struct {
+					Role               string
+					Content, Timestamp json.RawMessage
+				}
+			}
+			if json.Unmarshal(line, &entry) == nil {
+				switch entry.Type {
+				case "session":
+					cwd = entry.CWD
+				case "session_info":
+					title = strings.TrimSpace(entry.Name)
+				case "message":
+					role := entry.Message.Role
+					if role != "user" && role != "assistant" {
+						break
+					}
+					text := visibleText(entry.Message.Content)
+					if strings.TrimSpace(text) == "" {
+						break
+					}
+					if first == "" && role == "user" {
+						first = strings.Join(strings.Fields(text), " ")
+						runes := []rune(first)
+						if len(runes) > 160 {
+							first = string(runes[:160]) + "…"
+						}
+					}
+					sentAt := parseMessageTime(entry.Timestamp)
+					if sentAt == 0 {
+						sentAt = parseMessageTime(entry.Message.Timestamp)
+					}
+					messages = append(messages, message{role: role, text: text, sentAt: sentAt})
+				}
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+	}
+	if cwd != "" {
+		cwd = filepath.Clean(cwd)
+	}
+	if title != "" {
+		messages = append([]message{{role: "title", text: title}}, messages...)
+	} else {
+		title = first
+	}
+	return cwd, title, messages, nil
+}
+
+func parseMessageTime(raw json.RawMessage) int64 {
+	var ms int64
+	if json.Unmarshal(raw, &ms) == nil && ms > 0 {
+		return ms
+	}
+	var stamp string
+	if json.Unmarshal(raw, &stamp) == nil {
+		if parsed, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
+			return parsed.UnixMilli()
+		}
+	}
+	return 0
+}
+
+func readSessionID(path string) string {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	reader := bufio.NewScanner(file)
+	if !reader.Scan() {
+		return ""
+	}
+	var header struct{ Type, ID string }
+	if json.Unmarshal(reader.Bytes(), &header) != nil || header.Type != "session" {
+		return ""
+	}
+	return header.ID
+}
+
+func visibleText(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text
+	}
+	var blocks []struct{ Type, Text string }
+	if json.Unmarshal(raw, &blocks) != nil {
+		return ""
+	}
+	var parts []string
+	for _, block := range blocks {
+		if block.Type == "text" {
+			parts = append(parts, block.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+var errMessageLayoutChanged = errors.New("indexed messages do not match the session file")
+
+func updateSession(ctx context.Context, db *sql.DB, file sessionFile, backfill bool) (bool, error) {
+	source, err := os.Open(file.path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer source.Close()
+	cwd, title, messages, err := parseSession(ctx, io.LimitReader(source, file.stamp.size))
+	if err != nil {
+		return false, err
+	}
+	if !filepath.IsAbs(cwd) {
+		return false, nil
+	}
+	if backfill {
+		written, err := backfillMessageTimes(ctx, db, file, messages)
+		if !errors.Is(err, errMessageLayoutChanged) {
+			return written, err
+		}
+	}
+	if title == "" {
+		title = "Untitled session"
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var id int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO sessions(path,cwd,title,mtime,size,has_message_times) VALUES(?,?,?,?,?,1)
+ ON CONFLICT(path) DO UPDATE SET cwd=excluded.cwd,title=excluded.title,mtime=excluded.mtime,size=excluded.size,has_message_times=1
+ WHERE excluded.mtime >= sessions.mtime RETURNING id`, file.path, cwd, title, file.stamp.mtime, file.stamp.size).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id=?`, id); err != nil {
+		return false, err
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO messages(session_id,role,text,sent_at) VALUES(?,?,?,?)`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	for _, msg := range messages {
+		if _, err := stmt.ExecContext(ctx, id, msg.role, msg.text, msg.sentAt); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
+}
+
+// Fill timestamps on existing message rows without rewriting the FTS index.
+func backfillMessageTimes(ctx context.Context, db *sql.DB, file sessionFile, messages []message) (bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var sessionID int64
+	err = tx.QueryRowContext(ctx, `UPDATE sessions SET has_message_times=1
+	 WHERE path=? AND mtime=? AND size=? AND has_message_times=0 RETURNING id`, file.path, file.stamp.mtime, file.stamp.size).Scan(&sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id,role FROM messages WHERE session_id=? ORDER BY id`, sessionID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var role string
+		if err := rows.Scan(&id, &role); err != nil {
+			return false, err
+		}
+		if len(ids) >= len(messages) || role != messages[len(ids)].role {
+			return false, errMessageLayoutChanged
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if len(ids) != len(messages) {
+		return false, errMessageLayoutChanged
+	}
+	stmt, err := tx.PrepareContext(ctx, `UPDATE messages SET sent_at=? WHERE id=?`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	for i, id := range ids {
+		if sentAt := messages[i].sentAt; sentAt != 0 {
+			if _, err := stmt.ExecContext(ctx, sentAt, id); err != nil {
+				return false, err
+			}
+		}
+	}
+	return true, tx.Commit()
+}
+
+func deleteSession(ctx context.Context, db *sql.DB, path string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id=(SELECT id FROM sessions WHERE path=?)`, path); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE path=?`, path); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func readStamps(ctx context.Context, db *sql.DB) (map[string]indexedFile, error) {
+	rows, err := db.QueryContext(ctx, `SELECT path,mtime,size,has_message_times FROM sessions`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	known := map[string]indexedFile{}
+	for rows.Next() {
+		var path string
+		var s indexedFile
+		if err := rows.Scan(&path, &s.mtime, &s.size, &s.hasMessageTimes); err != nil {
+			return nil, err
+		}
+		known[path] = s
+	}
+	return known, rows.Err()
+}
+
+func watchIndex(ctx context.Context, db *sql.DB, root, cwd string, report func(progress)) {
+	var revision uint64
+	for ctx.Err() == nil {
+		err := syncIndex(ctx, db, root, cwd, func(working bool) {
+			if !working {
+				revision++
+			}
+			report(progress{busy: true, revision: revision})
+		})
+		report(progress{revision: revision, err: err})
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func syncIndex(ctx context.Context, db *sql.DB, root, cwd string, notify func(bool)) error {
+	known, err := readStamps(ctx, db)
+	if err != nil {
+		return err
+	}
+	files, err := sessionFiles(root, cwd)
+	if err != nil {
+		return err
+	}
+	busy := false
+	var firstErr error
+	changed := func() {
+		if !busy {
+			busy = true
+			notify(true)
+		}
+	}
+	for _, file := range files {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		old, exists := known[file.path]
+		delete(known, file.path)
+		unchanged := exists && old.stamp == file.stamp
+		if unchanged && old.hasMessageTimes {
+			continue
+		}
+		changed()
+		written, err := updateSession(ctx, db, file, unchanged)
+		if err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("index %s: %w", filepath.Base(file.path), err)
+		}
+		if written && err == nil {
+			notify(false)
+		}
+	}
+	for path := range known {
+		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		changed()
+		if err := deleteSession(ctx, db, path); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		notify(false)
+	}
+	return firstErr
+}
+
+func matchPhrase(query string) string { return `"` + strings.ReplaceAll(query, `"`, `""`) + `"` }
+func shortQuery(query string) bool    { return query != "" && utf8.RuneCountInString(query) < 3 }
+
+func searchSessions(ctx context.Context, db *sql.DB, cwd, query string) ([]session, error) {
+	if shortQuery(query) {
+		return nil, nil
+	}
+	sqlText := `SELECT s.id,s.path,s.cwd,s.title,s.mtime,s.has_message_times FROM sessions s`
+	var args []any
+	var where []string
+	if query != "" {
+		sqlText += ` JOIN messages m ON m.session_id=s.id JOIN search ON search.rowid=m.id`
+		where = append(where, `search MATCH ?`)
+		args = append(args, matchPhrase(query))
+	}
+	if cwd != "" {
+		where = append(where, `s.cwd=?`)
+		args = append(args, cwd)
+	}
+	if len(where) > 0 {
+		sqlText += ` WHERE ` + strings.Join(where, ` AND `)
+	}
+	if query != "" {
+		sqlText += ` GROUP BY s.id`
+	}
+	sqlText += ` ORDER BY s.mtime DESC,s.id DESC LIMIT 100`
+	rows, err := db.QueryContext(ctx, sqlText, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []session
+	for rows.Next() {
+		var s session
+		var mtime int64
+		if err := rows.Scan(&s.ID, &s.Path, &s.CWD, &s.Title, &mtime, &s.hasMessageTimes); err != nil {
+			return nil, err
+		}
+		s.Modified = time.Unix(0, mtime)
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+const (
+	matchOpen  = "\x01"
+	matchClose = "\x02"
+)
+
+type transcript struct {
+	messages     []message
+	matchedTitle string
+	best         int // index of the best conversation match, or -1
+}
+
+func previewSession(ctx context.Context, db *sql.DB, id int64, query string) (transcript, error) {
+	out := transcript{best: -1}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT id,role,text,sent_at FROM messages WHERE session_id=? ORDER BY id`, id)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	positions := map[int64]int{}
+	var first, last int64
+	for rows.Next() {
+		var msg message
+		var rowID int64
+		if err := rows.Scan(&rowID, &msg.role, &msg.text, &msg.sentAt); err != nil {
+			return out, err
+		}
+		if first == 0 {
+			first = rowID
+		}
+		last = rowID
+		if msg.role != "title" {
+			if query != "" {
+				positions[rowID] = len(out.messages)
+			}
+			out.messages = append(out.messages, msg)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	if first == 0 || query == "" {
+		return out, nil
+	}
+	// Each session occupies a contiguous run of message IDs. Give FTS that
+	// range so a common query need not highlight rows in other sessions.
+	hits, err := tx.QueryContext(ctx, `SELECT search.rowid,highlight(search,0,?,?) FROM search
+	 JOIN messages m ON m.id=search.rowid WHERE search MATCH ? AND search.rowid BETWEEN ? AND ?
+	 AND m.session_id=? ORDER BY rank,search.rowid`, matchOpen, matchClose, matchPhrase(query), first, last, id)
+	if err != nil {
+		return out, err
+	}
+	defer hits.Close()
+	for hits.Next() {
+		var rowID int64
+		var text string
+		if err := hits.Scan(&rowID, &text); err != nil {
+			return out, err
+		}
+		if i, ok := positions[rowID]; ok {
+			out.messages[i].marked = text
+			if out.best < 0 {
+				out.best = i
+			}
+		} else {
+			out.matchedTitle = text
+		}
+	}
+	return out, hits.Err()
+}
+
+func messageLabel(role string) string {
+	switch role {
+	case "user":
+		return "You"
+	case "assistant":
+		return "Pi"
+	default:
+		return "Session name"
+	}
+}
