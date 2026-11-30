@@ -12,6 +12,8 @@ On macOS (Apple Silicon or Intel):
 brew install alienxp03/tap/pesh
 ```
 
+If Homebrew reports **No available formula**, run `brew tap alienxp03/tap` and `brew update`, then retry the install.
+
 The Homebrew install uses a prebuilt binary. SQLite is included. Put `pi` on your `PATH` to resume a session.
 
 ```sh
