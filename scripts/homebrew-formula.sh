@@ -8,9 +8,12 @@ arch=${3:-all}
 [[ "$base" =~ ^(https://|file:///)[A-Za-z0-9._~/%:+-]+$ ]] || { echo 'Expected an HTTPS or file URL without unescaped spaces' >&2; exit 1; }
 case "$arch" in arm64|amd64|all) ;; *) exit 1;; esac
 cat <<RUBY
+# typed: false
+# frozen_string_literal: true
+
 class Pesh < Formula
   desc "Fast search and resume for Pi sessions"
-  homepage "https://pi.dev"
+  homepage "https://github.com/alienxp03/pesh"
   version "$version"
   depends_on :macos
 

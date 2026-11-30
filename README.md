@@ -2,14 +2,19 @@
 
 A terminal picker to search, preview, and resume saved [Pi](https://pi.dev) sessions.
 
-![pesh searching a synthetic session store, with the hotkey guide open](docs/screenshot.png)
+![pesh showing grouped sessions, session details, and highlighted conversation matches in a synthetic session store](docs/screenshot.png)
 
 ## Install
 
-Requires Go 1.26 or newer. SQLite is built into the binary. Put `pi` on your `PATH` to resume a session.
+On macOS (Apple Silicon or Intel):
 
 ```sh
-go install github.com/alienxp03/pesh@latest
+brew install alienxp03/tap/pesh
+```
+
+The Homebrew install uses a prebuilt binary. SQLite is included. Put `pi` on your `PATH` to resume a session.
+
+```sh
 pesh     # Start in the current folder
 pesh -g  # Start in Global
 ```
@@ -43,7 +48,9 @@ The picker opens in Normal mode. Press `/` to search, `Enter` to apply the query
 
 Results can be incomplete while **Indexing…** is visible. After the first pass, only changed session files are reprocessed. The local SQLite cache contains conversation text. To clear it, close `pesh` and remove the `pesh` folder under `~/Library/Caches` on macOS (or under `$XDG_CACHE_HOME` if set). The next run rebuilds it.
 
-## Build and package
+## Development
+
+Requires Go 1.26 or newer.
 
 ```sh
 go test ./...
@@ -51,11 +58,4 @@ go build .
 bash scripts/package-macos.sh 0.1.0
 ```
 
-To distribute via Homebrew, upload both archives under `dist/` to the same HTTPS URL, then generate `Formula/pesh.rb` for your tap:
-
-```sh
-bash scripts/homebrew-formula.sh 0.1.0 https://example.com/releases/v0.1.0 > /path/to/tap/Formula/pesh.rb
-brew install owner/tap/pesh
-```
-
-For a local-only tap, use `file://$PWD/dist` as the base URL and keep the archives in place.
+A version tag such as `v0.1.0` starts the release workflow. It tests the code and publishes both macOS archives and `SHA256SUMS` to GitHub Releases. The [Homebrew tap](https://github.com/alienxp03/homebrew-tap) is updated separately using `scripts/homebrew-formula.sh` with the release archives and their download URL.
