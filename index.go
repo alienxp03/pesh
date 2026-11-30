@@ -20,6 +20,7 @@ import (
 )
 
 const indexVersion = 4
+const maxDisplayTitleRunes = 160
 
 const (
 	sourcePi    = "pi"
@@ -413,6 +414,20 @@ func visibleText(raw json.RawMessage) string {
 
 var errMessageLayoutChanged = errors.New("indexed messages do not match the session file")
 
+func shortDisplayTitle(title string) string {
+	count, cutoff := 0, 0
+	for offset := range title {
+		if count == maxDisplayTitleRunes-1 {
+			cutoff = offset
+		}
+		if count == maxDisplayTitleRunes {
+			return title[:cutoff] + "…"
+		}
+		count++
+	}
+	return title
+}
+
 func updateSession(ctx context.Context, db *sql.DB, file sessionFile, backfill bool) (bool, error) {
 	source, err := os.Open(file.path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -450,7 +465,7 @@ func updateSession(ctx context.Context, db *sql.DB, file sessionFile, backfill b
  ON CONFLICT(path) DO UPDATE SET cwd=excluded.cwd,title=excluded.title,mtime=excluded.mtime,size=excluded.size,
  has_message_times=1,parent_id=excluded.parent_id
  WHERE excluded.mtime >= sessions.mtime RETURNING id`,
-		file.path, cwd, title, file.stamp.mtime, file.stamp.size, file.parent, file.parent).Scan(&id)
+		file.path, cwd, shortDisplayTitle(title), file.stamp.mtime, file.stamp.size, file.parent, file.parent).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -574,12 +589,22 @@ func readStamps(ctx context.Context, db *sql.DB) (map[string]indexedFile, error)
 
 func watchIndex(ctx context.Context, db *sql.DB, root, cwd string, codex codexSource, preferCodex bool, report func(progress)) {
 	var revision uint64
+	titlesReady := false
 	for ctx.Err() == nil {
 		notify := func(working bool) {
 			if !working {
 				revision++
 			}
 			report(progress{busy: true, revision: revision})
+		}
+		var titlesErr error
+		if !titlesReady {
+			var shortened bool
+			shortened, titlesErr = compactCachedTitles(ctx, db)
+			titlesReady = titlesErr == nil
+			if shortened {
+				notify(false)
+			}
 		}
 		var piErr, codexErr error
 		if preferCodex {
@@ -589,7 +614,7 @@ func watchIndex(ctx context.Context, db *sql.DB, root, cwd string, codex codexSo
 		if !preferCodex {
 			codexErr = codex.sync(ctx, db, notify)
 		}
-		err := errors.Join(piErr, codexErr)
+		err := errors.Join(titlesErr, piErr, codexErr)
 		report(progress{revision: revision, err: err})
 		select {
 		case <-ctx.Done():

@@ -123,6 +123,13 @@ func TestCodexAndPiShareIndex(t *testing.T) {
 	if rows := search("projected reply", searchScope{}); len(rows) != 0 {
 		t.Fatalf("stale projected text: %+v", rows)
 	}
+	longTitle := strings.Repeat("界", maxDisplayTitleRunes) + " Codex title tail"
+	execCodexFixture(t, state, `UPDATE threads SET name=? WHERE id=?`, longTitle, codexTestParent)
+	sync()
+	if rows := search("Codex title tail", searchScope{}); len(rows) != 1 ||
+		rows[0].ID != parent.ID || rows[0].Title != strings.Repeat("界", maxDisplayTitleRunes-1)+"…" {
+		t.Fatalf("renamed Codex title did not keep its searchable tail: %+v", rows)
+	}
 	execCodexFixture(t, state, `DELETE FROM threads WHERE id IN (?,?)`, codexTestChild, codexTestParent)
 	sync()
 	if rows := search("combined question", searchScope{}); len(rows) != 1 || rows[0].Source != sourcePi {

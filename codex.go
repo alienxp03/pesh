@@ -261,7 +261,7 @@ func updateCodexThread(ctx context.Context, tx, history *sql.Tx, change codexCha
 	 WHERE ?='' OR p.id IS NOT NULL
 	 ON CONFLICT(path) DO UPDATE SET cwd=excluded.cwd,title=excluded.title,mtime=excluded.mtime,parent_id=excluded.parent_id,
 	 archived=excluded.archived,source_revision=excluded.source_revision
-	 WHERE sessions.source_revision=? RETURNING id`, key, thread.cwd, title, time.UnixMilli(thread.recency).UnixNano(),
+	 WHERE sessions.source_revision=? RETURNING id`, key, thread.cwd, shortDisplayTitle(title), time.UnixMilli(thread.recency).UnixNano(),
 		thread.id, thread.archived, change.revision, parentKey, parentKey, change.previous).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil

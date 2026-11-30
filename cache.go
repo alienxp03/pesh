@@ -104,6 +104,55 @@ func openUserIndex(ctx context.Context, path, legacy string) (*sql.DB, error) {
 	return openIndex(ctx, path)
 }
 
+// Leave the indexed title in messages. Keep a pending entry so an interrupted
+// launch can finish reclaiming space after the display rows have been shortened.
+func compactCachedTitles(ctx context.Context, db *sql.DB) (bool, error) {
+	const compactTitles = "display-title-compaction"
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS pending_maintenance (
+	 name TEXT PRIMARY KEY
+	) WITHOUT ROWID`); err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE sessions SET title=substr(title,1,?)||'…' WHERE length(title)>?`,
+		maxDisplayTitleRunes-1, maxDisplayTitleRunes)
+	if err != nil {
+		return false, err
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if updated > 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO pending_maintenance(name) VALUES(?)`, compactTitles); err != nil {
+			return false, err
+		}
+	}
+	var pending bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pending_maintenance WHERE name=?)`, compactTitles).Scan(&pending); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if !pending {
+		return false, nil
+	}
+	if _, err := db.ExecContext(ctx, `VACUUM`); err != nil {
+		return updated > 0, err
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM pending_maintenance WHERE name=?`, compactTitles); err != nil {
+		return updated > 0, err
+	}
+	// A concurrent reader can delay truncation until the database next closes.
+	_, err = db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	return updated > 0, err
+}
+
 // Make a SQLite snapshot so older builds and any running readers can keep using
 // the old cache. Publish only the complete cache if another launch has not won.
 func seedIndex(ctx context.Context, path, legacy string) error {

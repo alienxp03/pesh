@@ -127,6 +127,48 @@ func TestIndexSearchAndRefresh(t *testing.T) {
 	}
 }
 
+func TestDisplayTitleCompactionKeepsFullSearchableTitle(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := openIndex(ctx, filepath.Join(dir, "index.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	root := filepath.Join(dir, "sessions")
+	const suffix = "title-tail-marker"
+	full := strings.Repeat("界", 9000) + " " + suffix
+	wantDisplay := strings.Repeat("界", maxDisplayTitleRunes-1) + "…"
+	writeSession(t, filepath.Join(root, "example.jsonl"), dir, full, "Prompt", "Reply")
+	if err := syncIndex(ctx, db, root, dir, func(bool) {}); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		rows, err := searchSessions(ctx, db, suffix, searchScope{})
+		if err != nil || len(rows) != 1 || rows[0].Title != wantDisplay {
+			t.Fatalf("search did not return the capped title: %d results, %v", len(rows), err)
+		}
+		preview, err := previewSession(ctx, db, rows[0].ID, suffix, false)
+		if err != nil || preview.matchedTitle != strings.TrimSuffix(full, suffix)+matchOpen+suffix+matchClose {
+			t.Fatalf("full indexed title did not survive: %v", err)
+		}
+	}
+	check()
+
+	// Simulate the display row from an existing cache.
+	if _, err := db.Exec(`UPDATE sessions SET title=?`, full); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := compactCachedTitles(ctx, db); err != nil || !changed {
+		t.Fatalf("compaction did not update the old display row: %t, %v", changed, err)
+	}
+	check()
+	if changed, err := compactCachedTitles(ctx, db); err != nil || changed {
+		t.Fatalf("compaction repeated on a capped title: %t, %v", changed, err)
+	}
+}
+
 func TestSubagentSearch(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
