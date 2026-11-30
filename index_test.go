@@ -169,6 +169,38 @@ func TestDisplayTitleCompactionKeepsFullSearchableTitle(t *testing.T) {
 	}
 }
 
+func TestSearchRanksGroupedResultsBeforeLimit(t *testing.T) {
+	ctx := context.Background()
+	db, err := openIndex(ctx, filepath.Join(t.TempDir(), "index.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`
+		WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<105)
+		INSERT INTO sessions(id,path,cwd,title,mtime,size)
+		SELECT n,'parent-'||n,'/test','Session',1000,0 FROM ids;
+		INSERT INTO sessions(id,path,cwd,title,mtime,size,parent_id,archived) VALUES
+		(106,'child-first','/test','Child',2000,0,105,0),
+		(107,'child-second','/test','Child',2000,0,105,0),
+		(108,'child-archived','/test','Child',2000,0,104,1);
+		INSERT INTO messages(session_id,role,text,sent_at) SELECT id,'user','shared term',0 FROM sessions;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	for _, archived := range []bool{false, true} {
+		rows, err := searchSessions(ctx, db, "shared term", searchScope{cwd: "/test", source: sourcePi, includeArchive: archived})
+		if err != nil || len(rows) != 100 {
+			t.Fatalf("grouped result limit: %d, %v", len(rows), err)
+		}
+		for i, row := range rows {
+			if row.ID != int64(105-i) || row.hasSubagentMatch != (i == 0 || (i == 1 && archived)) {
+				t.Fatalf("wrong result at %d: %+v", i, row)
+			}
+		}
+	}
+}
+
 func TestSubagentSearch(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -218,6 +250,9 @@ func TestSubagentSearch(t *testing.T) {
 	sync()
 	if rows := search("", ""); len(rows) != 2 || rows[0].hasSubagentMatch || rows[1].hasSubagentMatch {
 		t.Fatalf("recent sessions: %+v", rows)
+	}
+	if rows, err := searchSessionTerms(ctx, db, []string{"Original request", "Delegated request", "second unique result"}, searchScope{cwd: cwd}); err != nil || len(rows) != 1 || rows[0].Path != parent || !rows[0].hasSubagentMatch {
+		t.Fatalf("multi-term search across the parent and linked runs: %+v, %v", rows, err)
 	}
 	if rows := search(cwd, "flat child hit"); len(rows) != 1 || rows[0].Path != flat {
 		t.Fatalf("flat parent search: %+v", rows)
@@ -398,7 +433,7 @@ func TestReadSessionIDUsesHeader(t *testing.T) {
 func TestParseLongLineAndTruncatedTail(t *testing.T) {
 	huge := strings.Repeat("a", 256*1024)
 	input := `{"type":"session","cwd":"/repo"}` + "\n" + `{"type":"message","message":{"role":"user","content":"` + huge + `"}}` + "\n" + `{"type":"message"`
-	cwd, title, messages, err := parseSession(context.Background(), strings.NewReader(input))
+	cwd, title, _, messages, err := parseSession(context.Background(), strings.NewReader(input))
 	if err != nil || cwd != "/repo" || len([]rune(title)) != 161 || len(messages) != 1 || messages[0].text != huge {
 		t.Fatal("long line or partial tail was not handled")
 	}

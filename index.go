@@ -21,6 +21,7 @@ import (
 
 const indexVersion = 4
 const maxDisplayTitleRunes = 160
+const defaultSearchLimit = 100
 
 const (
 	sourcePi    = "pi"
@@ -294,22 +295,22 @@ func subagentFiles(dir, parent string) ([]sessionFile, error) {
 	return files, nil
 }
 
-func parseSession(ctx context.Context, source io.Reader) (cwd, title string, messages []message, err error) {
+func parseSession(ctx context.Context, source io.Reader) (cwd, title, nativeID string, messages []message, err error) {
 	r := bufio.NewReaderSize(source, 64*1024)
 	var first string
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", "", nil, err
+			return "", "", "", nil, err
 		}
 		line, readErr := r.ReadBytes('\n')
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return "", "", nil, readErr
+			return "", "", "", nil, readErr
 		}
 		if len(line) > 0 {
 			var entry struct {
-				Type, CWD, Name string
-				Timestamp       json.RawMessage
-				Message         struct {
+				Type, CWD, Name, ID string
+				Timestamp           json.RawMessage
+				Message             struct {
 					Role               string
 					Content, Timestamp json.RawMessage
 				}
@@ -317,7 +318,7 @@ func parseSession(ctx context.Context, source io.Reader) (cwd, title string, mes
 			if json.Unmarshal(line, &entry) == nil {
 				switch entry.Type {
 				case "session":
-					cwd = entry.CWD
+					cwd, nativeID = entry.CWD, entry.ID
 				case "session_info":
 					title = strings.TrimSpace(entry.Name)
 				case "message":
@@ -356,7 +357,7 @@ func parseSession(ctx context.Context, source io.Reader) (cwd, title string, mes
 	} else {
 		title = first
 	}
-	return cwd, title, messages, nil
+	return cwd, title, nativeID, messages, nil
 }
 
 func parseMessageTime(raw json.RawMessage) int64 {
@@ -437,7 +438,7 @@ func updateSession(ctx context.Context, db *sql.DB, file sessionFile, backfill b
 		return false, err
 	}
 	defer source.Close()
-	cwd, title, messages, err := parseSession(ctx, io.LimitReader(source, file.stamp.size))
+	cwd, title, nativeID, messages, err := parseSession(ctx, io.LimitReader(source, file.stamp.size))
 	if err != nil {
 		return false, err
 	}
@@ -445,7 +446,7 @@ func updateSession(ctx context.Context, db *sql.DB, file sessionFile, backfill b
 		return false, nil
 	}
 	if backfill {
-		written, err := backfillMessageTimes(ctx, db, file, messages)
+		written, err := backfillMessageTimes(ctx, db, file, nativeID, messages)
 		if !errors.Is(err, errMessageLayoutChanged) {
 			return written, err
 		}
@@ -459,13 +460,13 @@ func updateSession(ctx context.Context, db *sql.DB, file sessionFile, backfill b
 	}
 	defer tx.Rollback()
 	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO sessions(path,cwd,title,mtime,size,has_message_times,parent_id)
- SELECT ?,?,?,?,?,1,p.id FROM (SELECT 1) LEFT JOIN sessions p ON p.path=? AND p.parent_id IS NULL
+	err = tx.QueryRowContext(ctx, `INSERT INTO sessions(path,cwd,title,mtime,size,native_id,has_message_times,parent_id)
+ SELECT ?,?,?,?,?,?,1,p.id FROM (SELECT 1) LEFT JOIN sessions p ON p.path=? AND p.parent_id IS NULL
  WHERE ?='' OR p.id IS NOT NULL
  ON CONFLICT(path) DO UPDATE SET cwd=excluded.cwd,title=excluded.title,mtime=excluded.mtime,size=excluded.size,
- has_message_times=1,parent_id=excluded.parent_id
+ native_id=excluded.native_id,has_message_times=1,parent_id=excluded.parent_id
  WHERE excluded.mtime >= sessions.mtime RETURNING id`,
-		file.path, cwd, shortDisplayTitle(title), file.stamp.mtime, file.stamp.size, file.parent, file.parent).Scan(&id)
+		file.path, cwd, shortDisplayTitle(title), file.stamp.mtime, file.stamp.size, nativeID, file.parent, file.parent).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -500,15 +501,15 @@ func replaceMessages(ctx context.Context, tx *sql.Tx, id int64, messages []messa
 }
 
 // Fill timestamps on existing message rows without rewriting the FTS index.
-func backfillMessageTimes(ctx context.Context, db *sql.DB, file sessionFile, messages []message) (bool, error) {
+func backfillMessageTimes(ctx context.Context, db *sql.DB, file sessionFile, nativeID string, messages []message) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
 	var sessionID int64
-	err = tx.QueryRowContext(ctx, `UPDATE sessions SET has_message_times=1
-	 WHERE path=? AND mtime=? AND size=? AND has_message_times=0 RETURNING id`, file.path, file.stamp.mtime, file.stamp.size).Scan(&sessionID)
+	err = tx.QueryRowContext(ctx, `UPDATE sessions SET has_message_times=1,native_id=?
+	 WHERE path=? AND mtime=? AND size=? AND has_message_times=0 RETURNING id`, nativeID, file.path, file.stamp.mtime, file.stamp.size).Scan(&sessionID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -680,33 +681,72 @@ func matchPhrase(query string) string { return `"` + strings.ReplaceAll(query, `
 func shortQuery(query string) bool    { return query != "" && utf8.RuneCountInString(query) < 3 }
 
 type searchScope struct {
-	cwd, source    string
-	includeArchive bool
+	cwd, source                  string
+	includeArchive               bool
+	repoFolders                  []string // nil means there is no repository filter
+	modifiedSince, modifiedUntil time.Time
+	limit                        int
 }
 
 func searchSessions(ctx context.Context, db *sql.DB, query string, scope searchScope) ([]session, error) {
 	if shortQuery(query) {
 		return nil, nil
 	}
+	var terms []string
+	if query != "" {
+		terms = []string{query}
+	}
+	return searchSessionTerms(ctx, db, terms, scope)
+}
+
+func searchSessionTerms(ctx context.Context, db *sql.DB, terms []string, scope searchScope) ([]session, error) {
+	if scope.repoFolders != nil && len(scope.repoFolders) == 0 {
+		return nil, nil
+	}
 	const columns = `s.id,s.path,s.cwd,s.title,s.mtime,s.has_message_times,s.source,s.native_id,s.archived,s.source_revision`
 	sqlText := `SELECT ` + columns + `,0 FROM sessions s WHERE s.parent_id IS NULL`
 	var args []any
-	if query != "" {
-		// Group matching messages by transcript before joining them to the parent.
-		sqlText = `WITH sources AS (
-		 SELECT m.session_id FROM search JOIN messages m ON m.id=search.rowid
-		 WHERE search MATCH ? GROUP BY m.session_id
-		)
-		SELECT ` + columns + `,max(source.parent_id IS NOT NULL)
-		 FROM sources JOIN sessions source ON source.id=sources.session_id
-		 JOIN sessions s ON s.id=coalesce(source.parent_id,source.id) WHERE 1`
-		args = append(args, matchPhrase(query))
+	if len(terms) > 0 {
+		// Group and rank IDs before loading result titles and other display fields.
+		if len(terms) == 1 {
+			sqlText = `WITH sources AS (
+			 SELECT m.session_id FROM search JOIN messages m ON m.id=search.rowid
+			 WHERE search MATCH ? GROUP BY m.session_id`
+			args = append(args, matchPhrase(terms[0]))
+		} else {
+			phrases := make([]string, len(terms))
+			for i, term := range terms {
+				phrases[i] = matchPhrase(term)
+			}
+			encoded, err := json.Marshal(phrases)
+			if err != nil {
+				return nil, err
+			}
+			sqlText = `WITH sources AS (
+			 SELECT m.session_id,term.key AS term_id
+			 FROM json_each(?) term CROSS JOIN search JOIN messages m ON m.id=search.rowid
+			 WHERE search MATCH term.value GROUP BY term.key,m.session_id`
+			args = append(args, string(encoded))
+		}
+		sqlText += `
+		), hits AS (
+		 SELECT coalesce(source.parent_id,source.id) AS id,max(source.parent_id IS NOT NULL) AS child
+		 FROM sources CROSS JOIN sessions source ON source.id=sources.session_id WHERE 1`
+		if !scope.includeArchive {
+			sqlText += ` AND source.archived=0`
+		}
+		sqlText += ` GROUP BY 1`
+		if len(terms) > 1 {
+			sqlText += ` HAVING count(DISTINCT sources.term_id)=?`
+			args = append(args, len(terms))
+		}
+		sqlText += `
+		), ranked AS MATERIALIZED (
+		 SELECT s.id,s.mtime,hits.child
+		 FROM hits CROSS JOIN sessions s ON s.id=hits.id WHERE 1`
 	}
 	if !scope.includeArchive {
 		sqlText += ` AND s.archived=0`
-		if query != "" {
-			sqlText += ` AND source.archived=0`
-		}
 	}
 	if scope.source != "" {
 		sqlText += ` AND s.source=?`
@@ -716,10 +756,33 @@ func searchSessions(ctx context.Context, db *sql.DB, query string, scope searchS
 		sqlText += ` AND s.cwd=?`
 		args = append(args, scope.cwd)
 	}
-	if query != "" {
-		sqlText += ` GROUP BY s.id`
+	if !scope.modifiedSince.IsZero() {
+		sqlText += ` AND s.mtime>=?`
+		args = append(args, scope.modifiedSince.UnixNano())
 	}
-	sqlText += ` ORDER BY s.mtime DESC,s.id DESC LIMIT 100`
+	if !scope.modifiedUntil.IsZero() {
+		sqlText += ` AND s.mtime<?`
+		args = append(args, scope.modifiedUntil.UnixNano())
+	}
+	if scope.repoFolders != nil {
+		encoded, err := json.Marshal(scope.repoFolders)
+		if err != nil {
+			return nil, err
+		}
+		sqlText += ` AND s.cwd IN (SELECT value FROM json_each(?))`
+		args = append(args, string(encoded))
+	}
+	limit := scope.limit
+	if limit == 0 {
+		limit = defaultSearchLimit
+	}
+	sqlText += ` ORDER BY s.mtime DESC,s.id DESC LIMIT ?`
+	args = append(args, limit)
+	if len(terms) > 0 {
+		sqlText += `
+		) SELECT ` + columns + `,ranked.child FROM ranked CROSS JOIN sessions s ON s.id=ranked.id
+		 ORDER BY ranked.mtime DESC,ranked.id DESC`
+	}
 	rows, err := db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return nil, err

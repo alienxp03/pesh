@@ -6,7 +6,7 @@ import (
 )
 
 func TestGroupedListOrderAndSelection(t *testing.T) {
-	m := &picker{all: true, width: 43, height: 19, rows: []session{
+	m := &picker{location: scopeGlobal, width: 43, height: 19, rows: []session{
 		{CWD: "/repo/main"}, {CWD: "/repo/payments"}, {CWD: "/worktree/main"}, {CWD: "/other/main"}, {CWD: "/repo/payments"},
 	}, projects: map[string]projectRef{
 		"/repo/main":     {"git:/primary/.git", "checkout-with-a-long-folder-name"},
@@ -45,7 +45,7 @@ func TestGroupedListOrderAndSelection(t *testing.T) {
 		t.Fatal("wrong navigation at end of list")
 	}
 	// The current folder list is flat and retains its source order.
-	m.all = false
+	m.location = scopeFolder
 	if got := visualOrder(); !reflect.DeepEqual(got, []int{0, 1, 2, 3, 4}) {
 		t.Fatalf("flat visual order: %v", got)
 	}

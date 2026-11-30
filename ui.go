@@ -17,9 +17,11 @@ import (
 
 type tickMsg time.Time
 type listMsg struct {
-	seq  uint64
-	rows []session
-	err  error
+	seq          uint64
+	rows         []session
+	repoFolders  []string
+	repoRevision uint64
+	err          error
 }
 type previewMsg struct {
 	seq   uint64
@@ -33,11 +35,22 @@ type sessionIDMsg struct{ path, id string }
 type resumeMsg struct{ err error }
 type expireNoticeMsg uint64
 
+type locationScope uint8
+
+const (
+	scopeFolder locationScope = iota
+	scopeRepo
+	scopeGlobal
+)
+
 type picker struct {
 	ctx                           context.Context
 	db                            *sql.DB
 	cwd                           string
-	all                           bool
+	location                      locationScope
+	project                       projectRef
+	repoFolders                   []string
+	repoRevision                  uint64
 	scope                         searchScope
 	shared                        *atomic.Pointer[progress]
 	progress                      progress
@@ -70,7 +83,10 @@ func runUI(ctx context.Context, db *sql.DB, cwd string, global bool, scope searc
 	input.Prompt = "Search  "
 	input.Placeholder = "/ to search names, prompts, and replies"
 	input.CharLimit = 512
-	m := &picker{ctx: ctx, db: db, cwd: cwd, all: global, scope: scope, shared: state, progress: *state.Load(), input: input, width: 80, height: 24, dark: true, markdown: &markdownCache{}}
+	m := &picker{ctx: ctx, db: db, cwd: cwd, project: resolveProject(cwd), scope: scope, shared: state, progress: *state.Load(), input: input, width: 80, height: 24, dark: true, markdown: &markdownCache{}}
+	if global {
+		m.location = scopeGlobal
+	}
 	m.styleInput()
 	_, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
 	if ctx.Err() != nil {
@@ -94,11 +110,16 @@ func (m *picker) loadList(reset bool) tea.Cmd {
 	ctx, cancel := context.WithCancel(m.ctx)
 	m.listCancel = cancel
 	m.listSeq++
-	m.requestedRevision = m.shared.Load().revision
+	revision := m.shared.Load().revision
+	m.requestedRevision = revision
 	seq, query := m.listSeq, strings.TrimSpace(m.input.Value())
 	scope := m.scope
-	if !m.all {
+	location, project := m.location, m.project
+	if location == scopeFolder {
 		scope.cwd = m.cwd
+	}
+	if location == scopeRepo && m.repoRevision == revision {
+		scope.repoFolders = m.repoFolders
 	}
 	if reset {
 		m.pending = true
@@ -122,11 +143,20 @@ func (m *picker) loadList(reset bool) tea.Cmd {
 				return nil
 			}
 		}
-		rows, err := searchSessions(ctx, m.db, query, scope)
+		result := listMsg{seq: seq}
+		if location == scopeRepo && scope.repoFolders == nil {
+			result.repoFolders, result.err = repoSessionFolders(ctx, m.db, project)
+			if result.err != nil {
+				return result
+			}
+			result.repoRevision = revision
+			scope.repoFolders = result.repoFolders
+		}
+		result.rows, result.err = searchSessions(ctx, m.db, query, scope)
 		if ctx.Err() != nil {
 			return nil
 		}
-		return listMsg{seq, rows, err}
+		return result
 	}
 }
 
@@ -170,7 +200,7 @@ func (m *picker) loadProjects() tea.Cmd {
 		return nil
 	}
 	rows := m.rows
-	if !m.all {
+	if m.location != scopeGlobal {
 		rows = rows[m.cursor : m.cursor+1]
 	}
 	if m.projects == nil {
@@ -323,6 +353,9 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = msg.err
 			return m, nil
 		}
+		if msg.repoFolders != nil {
+			m.repoFolders, m.repoRevision = msg.repoFolders, msg.repoRevision
+		}
 		var selected session
 		if !m.pending && len(m.rows) > 0 {
 			selected = m.rows[m.cursor]
@@ -421,6 +454,21 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			case "y", "Y":
 				return m, m.copySelected(key == "Y")
+			case "s":
+				switch m.scope.source {
+				case sourcePi:
+					m.scope.source = sourceCodex
+				case sourceCodex:
+					m.scope.source = ""
+				default:
+					m.scope.source = sourcePi
+				}
+				m.err = nil
+				return m, m.loadList(true)
+			case "a":
+				m.scope.includeArchive = !m.scope.includeArchive
+				m.err = nil
+				return m, m.loadList(true)
 			case "q":
 				return m, tea.Quit
 			case "j", "k":
@@ -442,7 +490,14 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c":
 			return m, tea.Quit
 		case "tab":
-			m.all = !m.all
+			switch {
+			case m.location == scopeGlobal:
+				m.location = scopeFolder
+			case m.location == scopeFolder && m.project.isGit():
+				m.location = scopeRepo
+			default:
+				m.location = scopeGlobal
+			}
 			m.err = nil
 			return m, m.loadList(true)
 		case "up", "down":

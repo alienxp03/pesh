@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -52,7 +53,7 @@ func TestVimModeUsesSeparateNavigationAndSearchKeys(t *testing.T) {
 		t.Fatal("Esc did not cancel the edit and restore the confirmed query")
 	}
 	key(tea.KeyTab, "")
-	if !m.all || m.input.Value() != "jq/k" || m.searchMode {
+	if m.location != scopeGlobal || m.input.Value() != "jq/k" || m.searchMode {
 		t.Fatal("scope change did not keep Normal mode and the query")
 	}
 	for _, quit := range []struct {
@@ -67,6 +68,62 @@ func TestVimModeUsesSeparateNavigationAndSearchKeys(t *testing.T) {
 			t.Fatal("expected quit message in Normal mode")
 		}
 	}
+}
+
+func TestPickerRepoScopeAndFilters(t *testing.T) {
+	ctx := context.Background()
+	main, branch := makeWorktreeFixture(t)
+	outside := t.TempDir()
+	db, err := openIndex(ctx, filepath.Join(t.TempDir(), "index.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO sessions(id,path,cwd,title,mtime,size,source,archived) VALUES
+		(1,'main',?,'Main checkout',1,0,'pi',0),
+		(2,'branch',?,'Linked checkout',2,0,'codex',0),
+		(3,'archive',?,'Archived checkout',3,0,'codex',1)`, main, filepath.Join(branch, "nested"), branch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`WITH RECURSIVE ids(n) AS (SELECT 4 UNION ALL SELECT n+1 FROM ids WHERE n<104)
+		INSERT INTO sessions(id,path,cwd,title,mtime,size) SELECT n,'outside-'||n,?,'Other checkout',n,0 FROM ids`, outside); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO messages(session_id,role,text) SELECT id,'user','shared query' FROM sessions`); err != nil {
+		t.Fatal(err)
+	}
+	var state atomic.Pointer[progress]
+	state.Store(&progress{})
+	m := &picker{ctx: ctx, db: db, cwd: main, project: resolveProject(main), shared: &state, input: textinput.New()}
+	m.input.SetValue("shared query")
+	check := func(cmd tea.Cmd, scope locationScope, count int, paths ...string) {
+		t.Helper()
+		result := cmd().(listMsg)
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		m.Update(result)
+		if m.location != scope || len(m.rows) != count || m.input.Value() != "shared query" {
+			t.Fatalf("scope %d, rows %d, query %q", m.location, len(m.rows), m.input.Value())
+		}
+		for i, path := range paths {
+			if m.rows[i].Path != path {
+				t.Fatalf("row %d: got %q, want %q", i, m.rows[i].Path, path)
+			}
+		}
+	}
+	press := func(code rune, text string) tea.Cmd {
+		_, cmd := m.Update(tea.KeyPressMsg(tea.Key{Code: code, Text: text}))
+		return cmd
+	}
+	check(m.loadList(false), scopeFolder, 1, "main")
+	check(press(tea.KeyTab, ""), scopeRepo, 2, "branch", "main")
+	check(press('s', "s"), scopeRepo, 1, "main")
+	check(press('s', "s"), scopeRepo, 1, "branch")
+	check(press('a', "a"), scopeRepo, 2, "archive", "branch")
+	check(press('s', "s"), scopeRepo, 3, "archive", "branch", "main")
+	check(press(tea.KeyTab, ""), scopeGlobal, 100, "outside-104")
+	check(press(tea.KeyTab, ""), scopeFolder, 1, "main")
 }
 
 func TestFastDoubleEnterQueuesOnlyNormalModeResume(t *testing.T) {
@@ -165,8 +222,13 @@ func TestHeaderShowsScopeOnOneLine(t *testing.T) {
 	if got := head(); got != "pesh · ~/workspace/aurora" {
 		t.Fatalf("current header: %q", got)
 	}
-	m.all = true
+	m.location = scopeGlobal
 	if got := head(); got != "pesh · Global" {
 		t.Fatalf("global header: %q", got)
+	}
+	m.location, m.project.name = scopeRepo, "aurora"
+	m.scope = searchScope{source: sourceCodex, includeArchive: true}
+	if got := head(); got != "pesh · Repo · aurora · Codex · +Archived" {
+		t.Fatalf("repo header: %q", got)
 	}
 }

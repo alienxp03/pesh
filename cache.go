@@ -97,6 +97,9 @@ func unpackText(data []byte) (string, error) {
 }
 
 func openUserIndex(ctx context.Context, path, legacy string) (*sql.DB, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		// If the old cache is absent or damaged, the normal scan can rebuild it.
 		_ = seedIndex(ctx, path, legacy)

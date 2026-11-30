@@ -12,7 +12,7 @@ cat <<RUBY
 # frozen_string_literal: true
 
 class Pesh < Formula
-  desc "Fast search and resume for Pi sessions"
+  desc "Search and resume saved Pi and Codex sessions"
   homepage "https://github.com/alienxp03/pesh"
   version "$version"
   depends_on :macos

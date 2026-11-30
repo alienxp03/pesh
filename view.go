@@ -233,14 +233,20 @@ func (m *picker) render() string {
 	g := pickerGeometry(m.width, m.height)
 	t := pickerTheme(m.dark)
 	label := "Global"
-	if !m.all {
+	switch m.location {
+	case scopeFolder:
 		label = line(shortHome(m.cwd))
+	case scopeRepo:
+		label = "Repo · " + line(m.project.name)
 	}
 	switch m.scope.source {
 	case sourcePi:
 		label += " · Pi"
 	case sourceCodex:
 		label += " · Codex"
+	}
+	if m.scope.includeArchive {
+		label += " · +Archived"
 	}
 	head := t.accent.Render("pesh") + t.muted.Render(" · ")
 	available := g.width - ansi.StringWidth(head)
@@ -269,7 +275,7 @@ func (m *picker) render() string {
 	if m.searchMode {
 		hints = []string{keyHint(t, "Enter", "apply"), keyHint(t, "Esc", "cancel"), keyHint(t, "↑↓", "move"), keyHint(t, "Tab", "scope")}
 	} else {
-		hints = append(hints, keyHint(t, "q/Esc", "quit"))
+		hints = append(hints, keyHint(t, "q/Esc", "quit"), keyHint(t, "s", "source"), keyHint(t, "a", "archives"))
 	}
 	if !m.searchMode && len(m.preview.matches) > 0 {
 		hints = append(hints, keyHint(t, "n/N", "matches"))
@@ -327,8 +333,8 @@ func (m *picker) renderList(g geometry, t theme) []string {
 		body = append(body, t.muted.Render("Searching…"))
 	case len(m.rows) == 0:
 		body = append(body, t.muted.Render("No sessions found"))
-		if !m.all && query == "" {
-			body = append(body, keyHint(t, "Tab", "search all folders"))
+		if m.location != scopeGlobal && query == "" {
+			body = append(body, keyHint(t, "Tab", "change scope"))
 		}
 	default:
 		lines := m.listLines(g)
@@ -345,7 +351,7 @@ func (m *picker) renderList(g geometry, t theme) []string {
 			if selected {
 				prefix = "› "
 			}
-			if m.all {
+			if m.location == scopeGlobal {
 				prefix = " " + prefix
 			}
 			if row.Archived {
@@ -444,7 +450,7 @@ func (m *picker) renderPreview(g geometry, t theme) []string {
 		head = append(head, fit(title, width))
 		if g.detailsHeight == 0 {
 			stamp := row.Modified.Format(modifiedTimeFormat)
-			if m.all {
+			if m.location != scopeFolder {
 				path := line(shortHome(row.CWD))
 				const separator = "  ·  "
 				if available := width - ansi.StringWidth(stamp+separator); available >= 8 {

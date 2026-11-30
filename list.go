@@ -60,7 +60,7 @@ func projectHeading(name string, width, height int) []string {
 
 func (m *picker) listLines(g geometry) []listLine {
 	out := make([]listLine, 0, len(m.rows))
-	if !m.all {
+	if m.location != scopeGlobal {
 		for i := range m.rows {
 			out = append(out, listLine{session: i})
 		}

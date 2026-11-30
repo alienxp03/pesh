@@ -14,7 +14,7 @@ func TestRenderFitsTerminal(t *testing.T) {
 	for _, size := range [][2]int{{106, 26}, {75, 17}, {74, 26}, {48, 28}, {48, 19}, {32, 13}} {
 		input := textinput.New()
 		input.SetValue("refund")
-		m := &picker{input: input, width: size[0], height: size[1], dark: true, all: true,
+		m := &picker{input: input, width: size[0], height: size[1], dark: true, location: scopeGlobal,
 			rows: []session{{Title: "Long sample with 界 emoji 🌈 and newline\nnext line", CWD: "/a/long/path/to/project/folder"}},
 		}
 		m.preview = layoutTranscript(context.Background(), transcript{messages: []message{{role: "assistant", text: "Refund policy: use the original payment method to return the eligible amount. This sentence wraps.", marked: "Refund policy: use the " + matchOpen + "original payment method" + matchClose + " to return the eligible amount. This sentence wraps."}}}, "refund", m.previewWidth(), pickerTheme(true), nil)
@@ -73,7 +73,7 @@ func TestProjectColorsAndLongNames(t *testing.T) {
 		t.Fatalf("wide characters overflow: %q", got)
 	}
 	const name = "customer-communications-booking-confirmation-email"
-	m := &picker{width: 106, height: 24, all: true, dark: true, rows: []session{{CWD: "/repo/" + name, Title: "Readable session title after grouping"}}}
+	m := &picker{width: 106, height: 24, location: scopeGlobal, dark: true, rows: []session{{CWD: "/repo/" + name, Title: "Readable session title after grouping"}}}
 	g := pickerGeometry(m.width, m.height)
 	heading := projectHeading(name, g.listWidth-4, g.listHeight-2)
 	var parts []string

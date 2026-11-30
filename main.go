@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 )
 
-var version = "0.1.0"
+var version = "0.1.1"
 
 func paths() (root string, codex codexSource, cache, legacy string, err error) {
 	home, err := os.UserHomeDir()
@@ -66,12 +66,25 @@ func paths() (root string, codex codexSource, cache, legacy string, err error) {
 }
 
 func run() error {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "skill":
+			return runSkill(os.Args[2:], os.Stdout)
+		case "search", "show":
+			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+			defer cancel()
+			if os.Args[1] == "show" {
+				return runShow(ctx, os.Args[2:], os.Stdout)
+			}
+			return runSearch(ctx, os.Args[2:], os.Stdout)
+		}
+	}
 	showVersion := flag.Bool("version", false, "print the version")
 	global := flag.Bool("g", false, "start in Global scope")
 	source := flag.String("source", "all", "show sessions from all, pi, or codex")
 	archived := flag.Bool("archived", false, "include archived Codex sessions")
 	flag.Usage = func() {
-		fmt.Fprintln(flag.CommandLine.Output(), "Usage: pesh [-g] [--source all|pi|codex] [--archived] [--version]\n-g starts in Global scope. The default is the current folder.\nBrowse Pi and Codex sessions. j/k move, / searches, and Tab changes scope.\nIn Search mode, Enter applies and Esc cancels. In Normal mode, Enter resumes and q or Esc quits.")
+		fmt.Fprintln(flag.CommandLine.Output(), "Usage: pesh [-g] [--source all|pi|codex] [--archived] [--version]\n       "+searchUsage+"\n       "+showUsage+"\n       "+skillUsage+"\n-g starts in Global scope. The default is the current folder.\nBrowse Pi and Codex sessions. j/k move, / searches, and Tab changes scope.\nIn Search mode, Enter applies and Esc cancels. In Normal mode, Enter resumes and q or Esc quits.\nRun pesh COMMAND --help for command examples and flags.")
 	}
 	flag.Parse()
 	if *showVersion {
@@ -81,13 +94,9 @@ func run() error {
 	if flag.NArg() != 0 {
 		return fmt.Errorf("unexpected argument: %s", flag.Arg(0))
 	}
-	scope := searchScope{includeArchive: *archived}
-	switch *source {
-	case "all":
-	case sourcePi, sourceCodex:
-		scope.source = *source
-	default:
-		return fmt.Errorf("unknown source %q (use all, pi, or codex)", *source)
+	scope, err := newSearchScope(*source, *archived)
+	if err != nil {
+		return err
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -95,9 +104,6 @@ func run() error {
 	}
 	root, codex, cache, legacy, err := paths()
 	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(cache), 0700); err != nil {
 		return err
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)

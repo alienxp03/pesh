@@ -1,72 +1,84 @@
 # pesh
 
-A terminal picker to search, preview, and resume saved [Pi](https://pi.dev) and Codex sessions.
+Search, preview, and resume saved Pi and Codex sessions. Use the terminal picker to browse or the JSON CLI to look up past work from scripts and agents.
 
-![pesh showing grouped sessions, session details, and highlighted conversation matches in a synthetic session store](docs/screenshot.png)
+![pesh showing grouped sessions and highlighted conversation matches](docs/screenshot.png)
 
 ## Install
 
-On macOS (Apple Silicon or Intel):
+On Apple Silicon or Intel macOS:
 
 ```sh
 brew install alienxp03/tap/pesh
 ```
 
-If Homebrew reports **No available formula**, run `brew tap alienxp03/tap` and `brew update`, then retry the install.
+Run `brew update` if the formula is missing. The binary includes SQLite. To resume sessions, put the corresponding `pi` or `codex` command on your PATH.
 
-The Homebrew install uses a prebuilt binary. SQLite is included. Put `pi` or `codex` on your `PATH` to resume sessions from that tool.
+## Terminal picker
 
-```sh
-pesh                             # Pi and Codex in the current folder
-pesh -g                          # Pi and Codex across all folders
-pesh -g --source pi              # Pi only
-pesh -g --source codex           # Codex only
-pesh -g --source codex --archived # Also show archived Codex sessions
-```
-
-## Use
-
-The picker opens in Normal mode. Press `/` to search, `Enter` to apply the query, then `Enter` again to resume the selected session. Press `?` for the hotkey guide.
+`pesh` starts in the exact current folder. Use `pesh -g` to start in Global scope. Use `--source pi` or `--source codex` to select a source at startup.
 
 | Key | Action |
 | --- | --- |
-| `/` | Enter Search mode. Type at least three characters to match session names, prompts, and replies. |
-| `Enter` while searching | Apply the query and return to Normal mode without opening a session |
-| `Esc` while searching | Cancel edits and restore the previous query |
-| `j` / `k` in Normal mode, or `↑` / `↓` | Select the next or previous session |
-| `Tab` | Switch between the exact current folder and Global; keep the query |
-| `n` / `N` in Normal mode | Jump to the next or previous search match in the conversation |
-| `Ctrl+D` / `Ctrl+U` in Normal mode | Scroll the preview down or up half a page |
-| `PgUp` / `PgDn` | Scroll the preview by a page |
-| `Enter` in Normal mode | Open the selected session in its original tool and folder |
-| `y` / `Y` in Normal mode | Copy the session ID or the resume command |
-| `?` in Normal mode | Show the hotkey guide |
-| `q` or `Esc` in Normal mode | Quit |
+| `/` | Search session names, prompts, and replies. Type at least three characters. |
+| `Enter` / `Esc` while searching | Apply or cancel the query |
+| `j` / `k` or `↑` / `↓` | Select a session |
+| `Tab` | Cycle Folder, Repo, and Global. Keep the query. |
+| `s` | Cycle All, Pi, and Codex |
+| `a` | Toggle archived Codex sessions |
+| `n` / `N` | Jump to the next or previous match in the preview |
+| `Ctrl+D` / `Ctrl+U` | Scroll the preview by half a page |
+| `Enter` in Normal mode | Resume the selected session |
+| `y` / `Y` | Copy the session ID or resume command |
+| `?` | Show all hotkeys |
+| `q` / `Esc` in Normal mode | Quit |
 
-- **Scope:** Current folder matches the exact directory. Global groups sessions by Git project, including its worktrees, or by folder outside Git. Results show the 100 newest matches.
-- **Search:** Case-insensitive substring search across session names, prompts, and replies. Tool output and internal reasoning are not indexed.
-- **Subagent runs:** Search includes linked Pi and Codex subagent transcripts. A child match shows its transcript in the parent's preview. The parent uses one result row, and Enter resumes the parent.
-- **Archives:** Add `--archived` to search and preview archived Codex sessions. Unarchive them in Codex before resuming them in pesh.
-- **Preview:** A full conversation with lightweight Markdown and highlighted matches. Search finds text in the original messages, including link destinations. The details panel shows the selected session's project, folder, last modified time, and ID.
+Repo includes subfolders and linked Git worktrees. Global groups sessions by project or folder. Search includes linked subagent runs and shows their matches under the parent session. Unarchive a Codex session before resuming it.
+
+## JSON CLI
+
+```sh
+pesh search --repo . --since 7d --limit 10 "database migration" "rollback plan"
+pesh show --source codex ID --last 20
+```
+
+Pass the `source` and `id` from a search result to `show`. For Pi, you can also pass the result’s `path`. `show` returns session metadata and a `messages` array in conversation order. The default is the last 20 user and assistant messages. Each message has a `role`, `text`, and UTC `timestamp`. Missing timestamps are `null`.
+
+`search` returns the newest matches first as a JSON array. The default limit is 100. All terms must match in the session or its linked subagent runs. Quote multi-word phrases and put flags before terms.
+
+| Search flag | Effect |
+| --- | --- |
+| `--source pi\|codex` | Search one source. The default is both. |
+| `--cwd DIR` | Match the exact folder |
+| `--repo DIR` | Include the Git repo and its linked worktrees |
+| `--since TIME` / `--until TIME` | Filter by modification time. Start is inclusive and end is exclusive. |
+| `--limit N` | Cap the result count |
+| `--archived` | Include archived Codex sessions. Also works with `show`. |
+
+Time bounds accept UTC dates, RFC3339 timestamps, and ages such as `24h` or `7d`. You can omit search terms when you supply a folder, repo, or time bound. Run `pesh search --help` or `pesh show --help` for syntax.
+
+## Codex skill
+
+```sh
+pesh skill setup
+```
+
+This installs `~/.agents/skills/pesh/SKILL.md`. Invoke it with `$pesh`, or ask Codex to find a past session, recover a decision, or read a transcript. The skill uses help from the installed CLI. Setup preserves an existing edited skill.
 
 ## Session data and cache
 
-`pesh` reads `~/.pi/agent/sessions` by default. It respects `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` and never edits Pi's session files.
+Pi sessions default to `~/.pi/agent/sessions`. Override that with `PI_CODING_AGENT_DIR` or `PI_CODING_AGENT_SESSION_DIR`. Codex history comes from SQLite under `CODEX_HOME` (default `~/.codex`) or `CODEX_SQLITE_HOME`. pesh can read local rollout logs when SQLite history is unavailable or a linked run has no projected text.
 
-For Codex, pesh reads local history and metadata from SQLite. It uses `CODEX_HOME` (default `~/.codex`) and `CODEX_SQLITE_HOME` when set. It can read visible conversation events from local rollout logs when the SQLite schema is unavailable, or when a linked subagent has no projected text. Both agents share one pesh search index.
-
-Results can be incomplete while **Indexing…** is visible. After the first pass, only changed session files are reprocessed. The local SQLite cache contains conversation text. To clear it, close `pesh` and remove the `pesh` folder under `~/Library/Caches` on macOS (or under `$XDG_CACHE_HOME` if set). The next run rebuilds it.
-
-The current cache compresses message text when this saves space. The first launch can take longer while pesh copies and upgrades an existing Pi cache and indexes Codex. Older builds can continue to use their own cache files.
+Both sources share a local SQLite search cache under `~/Library/Caches/pesh` on macOS or `$XDG_CACHE_HOME/pesh` if set. The cache contains conversation text. The first run builds the index and later runs refresh changed sessions. Results may be incomplete while **Indexing…** is visible.
 
 ## Development
 
 Requires Go 1.26 or newer.
 
 ```sh
-go test ./...
+go test -race ./...
+go vet ./...
 go build .
-bash scripts/package-macos.sh 0.1.0
 ```
 
-A version tag such as `v0.1.0` starts the release workflow. It tests the code and publishes both macOS archives and `SHA256SUMS` to GitHub Releases. The [Homebrew tap](https://github.com/alienxp03/homebrew-tap) is updated separately using `scripts/homebrew-formula.sh` with the release archives and their download URL.
+A version tag such as `v0.1.1` runs CI and publishes both macOS archives and `SHA256SUMS`. The Homebrew formula generator is `scripts/homebrew-formula.sh`.

@@ -6,7 +6,8 @@ import (
 	"testing"
 )
 
-func TestProjectNameResolvesWorktreeAndSubfolder(t *testing.T) {
+func makeWorktreeFixture(t *testing.T) (string, string) {
+	t.Helper()
 	root := t.TempDir()
 	main := filepath.Join(root, "checkout")
 	branch := filepath.Join(root, "checkout-refunds")
@@ -21,13 +22,18 @@ func TestProjectNameResolvesWorktreeAndSubfolder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return main, branch
+}
+
+func TestProjectNameResolvesWorktreeAndSubfolder(t *testing.T) {
+	main, branch := makeWorktreeFixture(t)
 	mainProject := resolveProject(main)
 	for _, dir := range []string{main, branch, filepath.Join(main, "nested"), filepath.Join(branch, "nested")} {
 		if got := resolveProject(dir); got != mainProject || got.name != "checkout" {
 			t.Errorf("%s: project was %+v", dir, got)
 		}
 	}
-	if got := resolveProject(filepath.Join(root, "plain")); got.name != "plain" {
+	if got := resolveProject(filepath.Join(filepath.Dir(main), "plain")); got.name != "plain" {
 		t.Errorf("non-repo project was %+v", got)
 	}
 }
