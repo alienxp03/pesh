@@ -28,7 +28,15 @@ func resumeCommandText(id string) string {
 
 func copySession(ctx context.Context, row session, id string, command bool) tea.Cmd {
 	return func() tea.Msg {
-		if id == "" {
+		if row.Source == sourceCodex {
+			id = row.NativeID
+			if !isCodexID(id) {
+				return copyMsg{err: errors.New("this session has no usable Codex thread ID")}
+			}
+			if command && row.Archived {
+				return copyMsg{err: errors.New("unarchive this Codex session before resuming it")}
+			}
+		} else if id == "" {
 			id = readSessionID(row.Path)
 		}
 		if strings.TrimSpace(id) == "" || strings.IndexFunc(id, unicode.IsControl) >= 0 {
@@ -37,6 +45,9 @@ func copySession(ctx context.Context, row session, id string, command bool) tea.
 		payload, notice := id, "Copied session ID"
 		if command {
 			payload, notice = resumeCommandText(id), "Copied resume command"
+			if row.Source == sourceCodex {
+				payload = "codex resume " + id
+			}
 		}
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()

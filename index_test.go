@@ -74,7 +74,7 @@ func TestIndexSearchAndRefresh(t *testing.T) {
 	}
 	search := func(scope, q string) []session {
 		t.Helper()
-		rows, err := searchSessions(ctx, db, scope, q)
+		rows, err := searchSessions(ctx, db, q, searchScope{cwd: scope})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -96,21 +96,21 @@ func TestIndexSearchAndRefresh(t *testing.T) {
 	if len(rows) != 1 || rows[0].Path != a {
 		t.Fatalf("literal quote match: %v", rows)
 	}
-	preview, err := previewSession(ctx, db, rows[0].ID, `"refund"`)
+	preview, err := previewSession(ctx, db, rows[0].ID, `"refund"`, false)
 	if err != nil || len(preview.messages) != 2 || preview.best != 1 ||
 		!strings.Contains(preview.messages[1].marked, matchOpen+`"REFUND"`+matchClose) || preview.messages[0].text != "Where is the refund?" {
 		t.Fatalf("preview %+v, %v", preview, err)
 	}
-	preview, err = previewSession(ctx, db, rows[0].ID, "refund")
+	preview, err = previewSession(ctx, db, rows[0].ID, "refund", false)
 	if err != nil || len(preview.messages) != 2 || !strings.Contains(preview.messages[0].marked, matchOpen+"refund"+matchClose) ||
 		!strings.Contains(preview.messages[1].marked, matchOpen+"REFUND"+matchClose) {
 		t.Fatalf("all highlights %+v, %v", preview, err)
 	}
-	preview, err = previewSession(ctx, db, rows[0].ID, "first session")
+	preview, err = previewSession(ctx, db, rows[0].ID, "first session", false)
 	if err != nil || preview.matchedTitle != matchOpen+"First session"+matchClose || preview.best != -1 || len(preview.messages) != 2 {
 		t.Fatalf("title match %+v, %v", preview, err)
 	}
-	preview, err = previewSession(ctx, db, rows[0].ID, "")
+	preview, err = previewSession(ctx, db, rows[0].ID, "", false)
 	if err != nil || len(preview.messages) != 2 || preview.messages[0].role != "user" || preview.messages[1].role != "assistant" || strings.Contains(preview.messages[1].text, "hidden") {
 		t.Fatalf("conversation %+v, %v", preview, err)
 	}
@@ -158,7 +158,7 @@ func TestSubagentSearch(t *testing.T) {
 	}
 	search := func(scope, query string) []session {
 		t.Helper()
-		rows, err := searchSessions(ctx, db, scope, query)
+		rows, err := searchSessions(ctx, db, query, searchScope{cwd: scope})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -166,7 +166,7 @@ func TestSubagentSearch(t *testing.T) {
 	}
 	preview := func(row session, query string) transcript {
 		t.Helper()
-		data, err := previewSession(ctx, db, row.ID, query)
+		data, err := previewSession(ctx, db, row.ID, query, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -267,14 +267,14 @@ func TestMessageTimesBackfillPreservesSearchRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	before, err := searchSessions(ctx, db, "", "refund")
+	before, err := searchSessions(ctx, db, "refund", searchScope{})
 	if err != nil || len(before) != 1 || before[0].hasMessageTimes {
 		t.Fatalf("warm discovery before backfill: %+v, %v", before, err)
 	}
 	if err := syncIndex(ctx, db, root, "/demo", func(bool) {}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := previewSession(ctx, db, 1, "refund")
+	data, err := previewSession(ctx, db, 1, "refund", false)
 	at, _ := time.Parse(time.RFC3339Nano, "2026-11-30T17:19:23.456Z")
 	if err != nil || len(data.messages) != 2 || data.messages[0].sentAt != at.UnixMilli() || data.messages[1].sentAt != 1796059290000 {
 		t.Fatalf("backfilled messages: %+v, %v", data, err)
@@ -323,11 +323,11 @@ func TestCompressedCacheUpgrade(t *testing.T) {
 		plain != "text" || compressed != "blob" {
 		t.Fatalf("message storage %q/%q, %v", plain, compressed, err)
 	}
-	rows, err := searchSessions(ctx, db, "/demo", "žluťoučký")
+	rows, err := searchSessions(ctx, db, "žluťoučký", searchScope{cwd: "/demo"})
 	if err != nil || len(rows) != 1 || rows[0].ID != 12 {
 		t.Fatalf("Unicode search %+v, %v", rows, err)
 	}
-	data, err := previewSession(ctx, db, 12, "100%")
+	data, err := previewSession(ctx, db, 12, "100%", false)
 	if err != nil || len(data.messages) != 2 || data.messages[0].text != prompt ||
 		data.messages[1].text != long || data.messages[1].sentAt != 456 ||
 		!strings.Contains(data.messages[1].marked, matchOpen+"100%"+matchClose) {

@@ -19,7 +19,12 @@ import (
 	"unicode/utf8"
 )
 
-const indexVersion = 3
+const indexVersion = 4
+
+const (
+	sourcePi    = "pi"
+	sourceCodex = "codex"
+)
 
 const schema = `
 CREATE TABLE IF NOT EXISTS sessions (
@@ -51,7 +56,10 @@ INSERT INTO search(search) VALUES('rebuild');`
 type session struct {
 	ID               int64
 	Path, CWD, Title string
+	Source, NativeID string
 	Modified         time.Time
+	Archived         bool
+	sourceRevision   string
 	hasMessageTimes  bool
 	hasSubagentMatch bool
 }
@@ -141,12 +149,21 @@ func setupSchema(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
-	if version < indexVersion {
+	if version < 3 {
 		if _, err := conn.ExecContext(ctx, `UPDATE messages SET text=pesh_pack(CAST(text AS BLOB))
 		 WHERE length(CAST(text AS BLOB))>=?`, minCompressedText); err != nil {
 			return err
 		}
 		if _, err := conn.ExecContext(ctx, compressedSearchSchema); err != nil {
+			return err
+		}
+	}
+	if version < 4 {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'pi';
+		 ALTER TABLE sessions ADD COLUMN native_id TEXT NOT NULL DEFAULT '';
+		 ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+		 ALTER TABLE sessions ADD COLUMN source_revision TEXT NOT NULL DEFAULT '';
+		 CREATE INDEX session_source ON sessions(source,mtime DESC);`); err != nil {
 			return err
 		}
 		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", indexVersion)); err != nil {
@@ -440,24 +457,31 @@ func updateSession(ctx context.Context, db *sql.DB, file sessionFile, backfill b
 	if err != nil {
 		return false, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id=?`, id); err != nil {
+	if err := replaceMessages(ctx, tx, id, messages); err != nil {
 		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func replaceMessages(ctx context.Context, tx *sql.Tx, id int64, messages []message) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE session_id=?`, id); err != nil {
+		return err
 	}
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO messages(session_id,role,text,sent_at) VALUES(?,?,?,?)`)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer stmt.Close()
 	for _, msg := range messages {
 		packed, err := packText(msg.text)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if _, err := stmt.ExecContext(ctx, id, msg.role, packed, msg.sentAt); err != nil {
-			return false, err
+			return err
 		}
 	}
-	return true, tx.Commit()
+	return nil
 }
 
 // Fill timestamps on existing message rows without rewriting the FTS index.
@@ -531,7 +555,7 @@ func deleteSession(ctx context.Context, db *sql.DB, path string) error {
 }
 
 func readStamps(ctx context.Context, db *sql.DB) (map[string]indexedFile, error) {
-	rows, err := db.QueryContext(ctx, `SELECT path,mtime,size,has_message_times FROM sessions`)
+	rows, err := db.QueryContext(ctx, `SELECT path,mtime,size,has_message_times FROM sessions WHERE source='pi'`)
 	if err != nil {
 		return nil, err
 	}
@@ -548,15 +572,24 @@ func readStamps(ctx context.Context, db *sql.DB) (map[string]indexedFile, error)
 	return known, rows.Err()
 }
 
-func watchIndex(ctx context.Context, db *sql.DB, root, cwd string, report func(progress)) {
+func watchIndex(ctx context.Context, db *sql.DB, root, cwd string, codex codexSource, preferCodex bool, report func(progress)) {
 	var revision uint64
 	for ctx.Err() == nil {
-		err := syncIndex(ctx, db, root, cwd, func(working bool) {
+		notify := func(working bool) {
 			if !working {
 				revision++
 			}
 			report(progress{busy: true, revision: revision})
-		})
+		}
+		var piErr, codexErr error
+		if preferCodex {
+			codexErr = codex.sync(ctx, db, notify)
+		}
+		piErr = syncIndex(ctx, db, root, cwd, notify)
+		if !preferCodex {
+			codexErr = codex.sync(ctx, db, notify)
+		}
+		err := errors.Join(piErr, codexErr)
 		report(progress{revision: revision, err: err})
 		select {
 		case <-ctx.Done():
@@ -621,11 +654,16 @@ func syncIndex(ctx context.Context, db *sql.DB, root, cwd string, notify func(bo
 func matchPhrase(query string) string { return `"` + strings.ReplaceAll(query, `"`, `""`) + `"` }
 func shortQuery(query string) bool    { return query != "" && utf8.RuneCountInString(query) < 3 }
 
-func searchSessions(ctx context.Context, db *sql.DB, cwd, query string) ([]session, error) {
+type searchScope struct {
+	cwd, source    string
+	includeArchive bool
+}
+
+func searchSessions(ctx context.Context, db *sql.DB, query string, scope searchScope) ([]session, error) {
 	if shortQuery(query) {
 		return nil, nil
 	}
-	const columns = `s.id,s.path,s.cwd,s.title,s.mtime,s.has_message_times`
+	const columns = `s.id,s.path,s.cwd,s.title,s.mtime,s.has_message_times,s.source,s.native_id,s.archived,s.source_revision`
 	sqlText := `SELECT ` + columns + `,0 FROM sessions s WHERE s.parent_id IS NULL`
 	var args []any
 	if query != "" {
@@ -639,9 +677,19 @@ func searchSessions(ctx context.Context, db *sql.DB, cwd, query string) ([]sessi
 		 JOIN sessions s ON s.id=coalesce(source.parent_id,source.id) WHERE 1`
 		args = append(args, matchPhrase(query))
 	}
-	if cwd != "" {
+	if !scope.includeArchive {
+		sqlText += ` AND s.archived=0`
+		if query != "" {
+			sqlText += ` AND source.archived=0`
+		}
+	}
+	if scope.source != "" {
+		sqlText += ` AND s.source=?`
+		args = append(args, scope.source)
+	}
+	if scope.cwd != "" {
 		sqlText += ` AND s.cwd=?`
-		args = append(args, cwd)
+		args = append(args, scope.cwd)
 	}
 	if query != "" {
 		sqlText += ` GROUP BY s.id`
@@ -656,7 +704,7 @@ func searchSessions(ctx context.Context, db *sql.DB, cwd, query string) ([]sessi
 	for rows.Next() {
 		var s session
 		var mtime int64
-		if err := rows.Scan(&s.ID, &s.Path, &s.CWD, &s.Title, &mtime, &s.hasMessageTimes, &s.hasSubagentMatch); err != nil {
+		if err := rows.Scan(&s.ID, &s.Path, &s.CWD, &s.Title, &mtime, &s.hasMessageTimes, &s.Source, &s.NativeID, &s.Archived, &s.sourceRevision, &s.hasSubagentMatch); err != nil {
 			return nil, err
 		}
 		s.Modified = time.Unix(0, mtime)
@@ -675,9 +723,10 @@ type transcript struct {
 	matchedTitle  string
 	best          int // index of the best conversation match, or -1
 	onlySubagents bool
+	source        string
 }
 
-func previewSession(ctx context.Context, db *sql.DB, id int64, query string) (transcript, error) {
+func previewSession(ctx context.Context, db *sql.DB, id int64, query string, includeArchive bool) (transcript, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return transcript{}, err
@@ -687,11 +736,11 @@ func previewSession(ctx context.Context, db *sql.DB, id int64, query string) (tr
 	if err != nil || query == "" {
 		return out, err
 	}
-	return appendSubagentMatches(ctx, tx, id, query, out)
+	return appendSubagentMatches(ctx, tx, id, query, includeArchive, out)
 }
 
-func appendSubagentMatches(ctx context.Context, tx *sql.Tx, id int64, query string, out transcript) (transcript, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,title FROM sessions WHERE parent_id=? ORDER BY mtime DESC,id DESC`, id)
+func appendSubagentMatches(ctx context.Context, tx *sql.Tx, id int64, query string, includeArchive bool, out transcript) (transcript, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,title FROM sessions WHERE parent_id=? AND (archived=0 OR ?) ORDER BY mtime DESC,id DESC`, id, includeArchive)
 	if err != nil {
 		return out, err
 	}
@@ -797,11 +846,14 @@ func readTranscript(ctx context.Context, tx *sql.Tx, id int64, query string) (tr
 	return out, hits.Err()
 }
 
-func messageLabel(role string) string {
+func messageLabel(role, source string) string {
 	switch role {
 	case "user":
 		return "You"
 	case "assistant":
+		if source == sourceCodex {
+			return "Codex"
+		}
 		return "Pi"
 	case "subagent":
 		return "Match in subagent run"

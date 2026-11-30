@@ -40,4 +40,11 @@ func TestCopySessionWritesIDOrResumeCommand(t *testing.T) {
 	if got := resumeCommandText("a'b ; c"); got != "pi --session 'a'\"'\"'b ; c'" {
 		t.Fatalf("unsafe command quoting: %q", got)
 	}
+	codex := session{Source: sourceCodex, NativeID: codexTestParent}
+	if got := copySession(context.Background(), codex, "", true)().(copyMsg); got.err != nil {
+		t.Fatal(got.err)
+	}
+	if raw, err := os.ReadFile(sink); err != nil || string(raw) != "codex resume "+codex.NativeID {
+		t.Fatalf("Codex resume command %q (%v)", raw, err)
+	}
 }

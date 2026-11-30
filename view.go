@@ -236,6 +236,12 @@ func (m *picker) render() string {
 	if !m.all {
 		label = line(shortHome(m.cwd))
 	}
+	switch m.scope.source {
+	case sourcePi:
+		label += " · Pi"
+	case sourceCodex:
+		label += " · Codex"
+	}
 	head := t.accent.Render("pesh") + t.muted.Render(" · ")
 	available := g.width - ansi.StringWidth(head)
 	if m.progress.busy {
@@ -342,6 +348,12 @@ func (m *picker) renderList(g geometry, t theme) []string {
 			if m.all {
 				prefix = " " + prefix
 			}
+			if row.Archived {
+				prefix += "Archived · "
+			}
+			if row.Source == sourceCodex {
+				prefix += "Codex · "
+			}
 			title := prefix + line(row.Title)
 			if contentWidth >= 37 {
 				title = padded(title, contentWidth-8) + "  " + row.Modified.Format("Jan 02")
@@ -379,7 +391,10 @@ func (m *picker) renderDetails(g geometry, t theme) []string {
 				body = append(body, prefix+middleFit(value, available))
 			}
 		}
-		id := line(m.sessionIDs[row.Path])
+		id := line(row.NativeID)
+		if id == "" {
+			id = line(m.sessionIDs[row.Path])
+		}
 		if id == "" {
 			id = "—"
 		}
@@ -509,7 +524,7 @@ func layoutTranscript(ctx context.Context, data transcript, query string, width 
 			frame.matches = append(frame.matches, -1)
 		}
 	}
-	palette := newChatPalette(t.dark)
+	palette := newChatPalette(t.dark, data.source)
 	for i, msg := range data.messages {
 		if ctx.Err() != nil {
 			return frame

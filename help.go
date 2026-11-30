@@ -14,7 +14,7 @@ var hotkeys = [...]struct{ key, description string }{
 	{"n / N", "Next / previous search match"},
 	{"Ctrl+D / U", "Scroll preview half a page"},
 	{"y", "Copy session ID"},
-	{"Y", "Copy pi --session <id>"},
+	{"Y", "Copy resume command"},
 	{"q / Esc", "Quit pesh"},
 	{"?", "Show hotkeys"},
 	{"", "Search mode"},

@@ -38,6 +38,7 @@ type picker struct {
 	db                            *sql.DB
 	cwd                           string
 	all                           bool
+	scope                         searchScope
 	shared                        *atomic.Pointer[progress]
 	progress                      progress
 	input                         textinput.Model
@@ -64,12 +65,12 @@ type picker struct {
 	err                           error
 }
 
-func runUI(ctx context.Context, db *sql.DB, cwd string, global bool, state *atomic.Pointer[progress]) error {
+func runUI(ctx context.Context, db *sql.DB, cwd string, global bool, scope searchScope, state *atomic.Pointer[progress]) error {
 	input := textinput.New()
 	input.Prompt = "Search  "
 	input.Placeholder = "/ to search names, prompts, and replies"
 	input.CharLimit = 512
-	m := &picker{ctx: ctx, db: db, cwd: cwd, all: global, shared: state, progress: *state.Load(), input: input, width: 80, height: 24, dark: true, markdown: &markdownCache{}}
+	m := &picker{ctx: ctx, db: db, cwd: cwd, all: global, scope: scope, shared: state, progress: *state.Load(), input: input, width: 80, height: 24, dark: true, markdown: &markdownCache{}}
 	m.styleInput()
 	_, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
 	if ctx.Err() != nil {
@@ -94,9 +95,10 @@ func (m *picker) loadList(reset bool) tea.Cmd {
 	m.listCancel = cancel
 	m.listSeq++
 	m.requestedRevision = m.shared.Load().revision
-	seq, query, cwd := m.listSeq, strings.TrimSpace(m.input.Value()), m.cwd
-	if m.all {
-		cwd = ""
+	seq, query := m.listSeq, strings.TrimSpace(m.input.Value())
+	scope := m.scope
+	if !m.all {
+		scope.cwd = m.cwd
 	}
 	if reset {
 		m.pending = true
@@ -120,7 +122,7 @@ func (m *picker) loadList(reset bool) tea.Cmd {
 				return nil
 			}
 		}
-		rows, err := searchSessions(ctx, m.db, cwd, query)
+		rows, err := searchSessions(ctx, m.db, query, scope)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -145,13 +147,15 @@ func (m *picker) loadPreview(jump bool) tea.Cmd {
 	m.previewLoading = true
 	ctx, cancel := context.WithCancel(m.ctx)
 	m.previewCancel = cancel
-	seq, id, query := m.previewSeq, m.rows[m.cursor].ID, strings.TrimSpace(m.input.Value())
+	seq, row, query := m.previewSeq, m.rows[m.cursor], strings.TrimSpace(m.input.Value())
+	includeArchive := m.scope.includeArchive
 	width, theme, cache := m.previewWidth(), pickerTheme(m.dark), m.markdown
 	return func() tea.Msg {
 		defer cancel()
-		data, err := previewSession(ctx, m.db, id, query)
+		data, err := previewSession(ctx, m.db, row.ID, query, includeArchive)
 		var frame previewFrame
 		if err == nil {
+			data.source = row.Source
 			frame = layoutTranscript(ctx, data, query, width, theme, cache)
 		}
 		if ctx.Err() != nil {
@@ -195,6 +199,9 @@ func (m *picker) loadSessionID() tea.Cmd {
 	if m.pending || len(m.rows) == 0 {
 		return nil
 	}
+	if m.rows[m.cursor].Source == sourceCodex {
+		return nil
+	}
 	path := m.rows[m.cursor].Path
 	if m.sessionIDs == nil {
 		m.sessionIDs = make(map[string]string)
@@ -208,19 +215,36 @@ func (m *picker) loadSessionID() tea.Cmd {
 
 func resumeCommand(s session) tea.Cmd {
 	fail := func(err error) tea.Cmd { return func() tea.Msg { return resumeMsg{err} } }
-	if info, err := os.Stat(s.CWD); err != nil || !info.IsDir() {
-		return fail(fmt.Errorf("session folder is missing or inaccessible: %s", s.CWD))
-	}
-	if info, err := os.Stat(s.Path); err != nil || !info.Mode().IsRegular() {
-		return fail(fmt.Errorf("session file is missing or inaccessible: %s", s.Path))
-	}
-	path, err := exec.LookPath("pi")
+	name, args, err := resumeInvocation(s)
 	if err != nil {
-		return fail(fmt.Errorf("Pi is not on PATH"))
+		return fail(err)
 	}
-	cmd := exec.Command(path, "--session", s.Path)
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return fail(fmt.Errorf("%s is not on PATH", name))
+	}
+	cmd := exec.Command(path, args...)
 	cmd.Dir = s.CWD
 	return tea.ExecProcess(cmd, func(err error) tea.Msg { return resumeMsg{err} })
+}
+
+func resumeInvocation(s session) (string, []string, error) {
+	if s.Archived {
+		return "", nil, fmt.Errorf("unarchive this Codex session before resuming it")
+	}
+	if info, err := os.Stat(s.CWD); err != nil || !info.IsDir() {
+		return "", nil, fmt.Errorf("session folder is missing or inaccessible: %s", s.CWD)
+	}
+	if s.Source == sourceCodex {
+		if !isCodexID(s.NativeID) {
+			return "", nil, fmt.Errorf("this session has no usable Codex thread ID")
+		}
+		return "codex", []string{"resume", s.NativeID}, nil
+	}
+	if info, err := os.Stat(s.Path); err != nil || !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("session file is missing or inaccessible: %s", s.Path)
+	}
+	return "pi", []string{"--session", s.Path}, nil
 }
 
 func (m *picker) enterSearch() tea.Cmd {
@@ -316,7 +340,8 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if s.Modified.Equal(selected.Modified) {
 					m.keepSelectionVisible()
 					var reload tea.Cmd
-					if s.hasMessageTimes != selected.hasMessageTimes || s.hasSubagentMatch || selected.hasSubagentMatch {
+					if s.hasMessageTimes != selected.hasMessageTimes || s.sourceRevision != selected.sourceRevision ||
+						s.hasSubagentMatch || selected.hasSubagentMatch {
 						reload = m.loadPreview(false)
 					}
 					return m, tea.Batch(reload, m.loadProjects(), m.loadSessionID())

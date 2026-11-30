@@ -8,20 +8,20 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-type chatPalette struct{ reply, prompt string }
+type chatPalette struct{ reply, prompt, source string }
 
-func newChatPalette(dark bool) chatPalette {
+func newChatPalette(dark bool, source string) chatPalette {
 	rail := func(color string) string { return lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Render("│") }
 	if dark {
-		return chatPalette{reply: rail("#759caf"), prompt: rail("#6ba28b")}
+		return chatPalette{reply: rail("#759caf"), prompt: rail("#6ba28b"), source: source}
 	}
-	return chatPalette{reply: rail("#486d85"), prompt: rail("#357859")}
+	return chatPalette{reply: rail("#486d85"), prompt: rail("#357859"), source: source}
 }
 
-func messageCaption(msg message, width int, t theme) string {
+func messageCaption(msg message, width int, t theme, source string) string {
 	label, separator := "", ""
 	if msg.role != "user" {
-		label, separator = messageLabel(msg.role), " · "
+		label, separator = messageLabel(msg.role, source), " · "
 	}
 	head := ""
 	if label != "" {
@@ -58,7 +58,7 @@ func layoutMessage(msg message, width int, t theme, palette chatPalette, cache *
 	}
 	available := max(1, maxWidth-inset)
 	body := cache.render(msg, available, t)
-	caption := messageCaption(msg, available, t)
+	caption := messageCaption(msg, available, t, palette.source)
 	contentWidth := ansi.StringWidth(caption)
 	for _, line := range body {
 		contentWidth = max(contentWidth, ansi.StringWidth(line.text))

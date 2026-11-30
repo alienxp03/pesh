@@ -120,7 +120,7 @@ func TestConversationUsesLeadingRails(t *testing.T) {
 		{role: "assistant", text: "This **longer** reply fits beside the rail."},
 	}}
 	theme := pickerTheme(true)
-	palette := newChatPalette(true)
+	palette := newChatPalette(true, sourcePi)
 	lines := layoutTranscript(context.Background(), data, "", width, theme, nil).lines
 	if len(lines) != 5 || lines[2] != "" || !strings.HasSuffix(strings.TrimSpace(ansi.Strip(lines[1])), "30 Nov 2026 · 6:21 PM") || ansi.StringWidth(lines[1]) != width || strings.Contains(lines[1], "You") {
 		t.Fatalf("caption alignment or spacing: %q", lines)
@@ -138,7 +138,7 @@ func TestConversationUsesLeadingRails(t *testing.T) {
 
 func TestPromptRailSurvivesActiveMatch(t *testing.T) {
 	style := pickerTheme(true)
-	palette := newChatPalette(true)
+	palette := newChatPalette(true, sourcePi)
 	data := transcript{best: 0, messages: []message{{role: "user", text: "refund in a long prompt", marked: matchOpen + "refund" + matchClose + " in a long prompt"}}}
 	frame := layoutTranscript(context.Background(), data, "refund", 55, style, nil)
 	if len(frame.matches) != 1 {
@@ -157,11 +157,11 @@ func TestMessageCaptionUsesLocalTwelveHourTime(t *testing.T) {
 	at := time.Date(2026, time.November, 30, 17, 5, 0, 0, time.Local).UnixMilli()
 	theme := pickerTheme(true)
 	msg := message{role: "user", sentAt: at}
-	styled := messageCaption(msg, 44, theme)
+	styled := messageCaption(msg, 44, theme, sourcePi)
 	full := ansi.Strip(styled)
-	narrow := ansi.Strip(messageCaption(msg, 20, theme))
+	narrow := ansi.Strip(messageCaption(msg, 20, theme, sourcePi))
 	msg.role = "assistant"
-	pi := ansi.Strip(messageCaption(msg, 44, theme))
+	pi := ansi.Strip(messageCaption(msg, 44, theme, sourcePi))
 	if full != "30 Nov 2026 · 5:05 PM" || narrow != "5:05 PM" || pi != "Pi · 30 Nov 2026 · 5:05 PM" || styled != theme.muted.Italic(true).Render(full) {
 		t.Fatalf("time labels: %q, %q, %q", full, narrow, pi)
 	}

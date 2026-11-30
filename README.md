@@ -1,6 +1,6 @@
 # pesh
 
-A terminal picker to search, preview, and resume saved [Pi](https://pi.dev) sessions.
+A terminal picker to search, preview, and resume saved [Pi](https://pi.dev) and Codex sessions.
 
 ![pesh showing grouped sessions, session details, and highlighted conversation matches in a synthetic session store](docs/screenshot.png)
 
@@ -14,11 +14,14 @@ brew install alienxp03/tap/pesh
 
 If Homebrew reports **No available formula**, run `brew tap alienxp03/tap` and `brew update`, then retry the install.
 
-The Homebrew install uses a prebuilt binary. SQLite is included. Put `pi` on your `PATH` to resume a session.
+The Homebrew install uses a prebuilt binary. SQLite is included. Put `pi` or `codex` on your `PATH` to resume sessions from that tool.
 
 ```sh
-pesh     # Start in the current folder
-pesh -g  # Start in Global
+pesh                             # Pi and Codex in the current folder
+pesh -g                          # Pi and Codex across all folders
+pesh -g --source pi              # Pi only
+pesh -g --source codex           # Codex only
+pesh -g --source codex --archived # Also show archived Codex sessions
 ```
 
 ## Use
@@ -35,23 +38,26 @@ The picker opens in Normal mode. Press `/` to search, `Enter` to apply the query
 | `n` / `N` in Normal mode | Jump to the next or previous search match in the conversation |
 | `Ctrl+D` / `Ctrl+U` in Normal mode | Scroll the preview down or up half a page |
 | `PgUp` / `PgDn` | Scroll the preview by a page |
-| `Enter` in Normal mode | Open the selected session in Pi, in its original folder |
-| `y` / `Y` in Normal mode | Copy the session ID / copy `pi --session <id>` |
+| `Enter` in Normal mode | Open the selected session in its original tool and folder |
+| `y` / `Y` in Normal mode | Copy the session ID or the resume command |
 | `?` in Normal mode | Show the hotkey guide |
 | `q` or `Esc` in Normal mode | Quit |
 
 - **Scope:** Current folder matches the exact directory. Global groups sessions by Git project, including its worktrees, or by folder outside Git. Results show the 100 newest matches.
 - **Search:** Case-insensitive substring search across session names, prompts, and replies. Tool output and internal reasoning are not indexed.
-- **Subagent runs:** Search includes transcripts saved by `pi-subagents` under a parent session. A child match shows its transcript in the parent's preview. The parent uses one result row, and Enter resumes the parent.
+- **Subagent runs:** Search includes linked Pi and Codex subagent transcripts. A child match shows its transcript in the parent's preview. The parent uses one result row, and Enter resumes the parent.
+- **Archives:** Add `--archived` to search and preview archived Codex sessions. Unarchive them in Codex before resuming them in pesh.
 - **Preview:** A full conversation with lightweight Markdown and highlighted matches. Search finds text in the original messages, including link destinations. The details panel shows the selected session's project, folder, last modified time, and ID.
 
 ## Session data and cache
 
 `pesh` reads `~/.pi/agent/sessions` by default. It respects `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` and never edits Pi's session files.
 
+For Codex, pesh reads local history and metadata from SQLite. It uses `CODEX_HOME` (default `~/.codex`) and `CODEX_SQLITE_HOME` when set. It can read visible conversation events from local rollout logs when the SQLite schema is unavailable, or when a linked subagent has no projected text. Both agents share one pesh search index.
+
 Results can be incomplete while **Indexing…** is visible. After the first pass, only changed session files are reprocessed. The local SQLite cache contains conversation text. To clear it, close `pesh` and remove the `pesh` folder under `~/Library/Caches` on macOS (or under `$XDG_CACHE_HOME` if set). The next run rebuilds it.
 
-The current cache compresses message text when this saves space. The first launch can take longer while pesh copies and upgrades an existing cache. Older builds can continue to use their `index-v1-*.sqlite` files.
+The current cache compresses message text when this saves space. The first launch can take longer while pesh copies and upgrades an existing Pi cache and indexes Codex. Older builds can continue to use their own cache files.
 
 ## Development
 
