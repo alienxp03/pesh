@@ -40,9 +40,14 @@ func TestSearchCommandOutputsMatchesFromSharedIndex(t *testing.T) {
 	}
 	activeFile := filepath.Join(codexRoot, "sessions", "rollout-test.jsonl")
 	archiveFile := filepath.Join(codexRoot, "archived_sessions", "rollout-test.jsonl")
-	writeCodexRollout(t, activeFile, codexTestParent, dir, "cli",
+	events := []string{
 		`{"type":"event_msg","payload":{"type":"user_message","message":"shared phrase about a database"}}`,
-		`{"type":"event_msg","payload":{"type":"agent_message","message":"The migration is ready"}}`)
+		`{"type":"event_msg","payload":{"type":"agent_message","message":"The migration is ready"}}`,
+	}
+	for range 20 {
+		events = append(events, `{"type":"event_msg","payload":{"type":"agent_message","message":"An unrelated follow-up"}}`)
+	}
+	writeCodexRollout(t, activeFile, codexTestParent, dir, "cli", events...)
 	writeCodexRollout(t, archiveFile, codexTestArchive, dir, "cli",
 		`{"type":"event_msg","payload":{"type":"user_message","message":"shared phrase about a database migration"}}`)
 	start := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
@@ -72,6 +77,10 @@ func TestSearchCommandOutputsMatchesFromSharedIndex(t *testing.T) {
 		rows[0].CWD != dir || rows[0].Modified.IsZero() || rows[0].Archived {
 		t.Fatalf("wrong Codex result: %+v", rows)
 	}
+	wantExcerpt := searchExcerpt{Role: "user", Text: "shared phrase about a database", MatchEnd: len("shared phrase")}
+	if rows[0].Excerpt == nil || *rows[0].Excerpt != wantExcerpt {
+		t.Fatalf("expected an excerpt from before the last 20 messages: %+v", rows[0].Excerpt)
+	}
 	if rows := run("shared phrase"); len(rows) != 2 {
 		t.Fatalf("combined search should refresh both sources: %+v", rows)
 	}
@@ -87,8 +96,8 @@ func TestSearchCommandOutputsMatchesFromSharedIndex(t *testing.T) {
 	if rows := run("plainly missing"); len(rows) != 0 {
 		t.Fatalf("unexpected match: %+v", rows)
 	}
-	if rows := run("MIGRATION", "database", "shared phrase"); len(rows) != 1 || rows[0].ID != codexTestParent {
-		t.Fatalf("separate terms should match across messages: %+v", rows)
+	if rows := run("MIGRATION", "database", "shared phrase"); len(rows) != 1 || rows[0].ID != codexTestParent || rows[0].Excerpt == nil || *rows[0].Excerpt != wantExcerpt {
+		t.Fatalf("separate terms should match across messages and show the message with most matches: %+v", rows)
 	}
 	if rows := run("database", "missing"); len(rows) != 0 {
 		t.Fatalf("partial matches should be excluded: %+v", rows)
@@ -99,11 +108,24 @@ func TestSearchCommandOutputsMatchesFromSharedIndex(t *testing.T) {
 	if rows := run("--archived", "--since", "2026-11-30T01:00:00+01:00", "--until", "2026-12-01", "database", "migration"); len(rows) != 1 || rows[0].ID != codexTestParent {
 		t.Fatalf("time range should include its start and exclude its end: %+v", rows)
 	}
-	if rows := run("--until", "2026-11-30"); len(rows) != 1 || rows[0].ID != "pi-example" {
+	if rows := run("--until", "2026-11-30"); len(rows) != 1 || rows[0].ID != "pi-example" || rows[0].Excerpt != nil {
 		t.Fatalf("time-only search should work with an open start: %+v", rows)
 	}
 	if rows := run("--archived", "--since", "2026-12-01"); len(rows) != 1 || rows[0].ID != codexTestArchive {
 		t.Fatalf("time-only search should work with an open end: %+v", rows)
+	}
+}
+
+func TestExcerptAroundMatch(t *testing.T) {
+	for _, n := range []int{79, 80, 81} {
+		before, after := strings.Repeat("界", n), strings.Repeat("🌙", n)
+		got := excerptAroundMatch(before+matchOpen+"Home Repo"+matchClose+after, "assistant")
+		if n > 80 {
+			before, after = "…"+strings.Repeat("界", 80), strings.Repeat("🌙", 80)+"…"
+		}
+		if got == nil || got.Role != "assistant" || got.Text != before+"Home Repo"+after || got.MatchStart != n || got.MatchEnd != n+9 {
+			t.Errorf("%d characters on each side: %+v", n, got)
+		}
 	}
 }
 

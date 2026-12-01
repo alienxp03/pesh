@@ -44,7 +44,7 @@ pesh show --source codex ID --last 20
 
 Pass the `source` and `id` from a search result to `show`. For Pi, you can also pass the result’s `path`. `show` returns session metadata and a `messages` array in conversation order. The default is the last 20 user and assistant messages. Each message has a `role`, `text`, and UTC `timestamp`. Missing timestamps are `null`.
 
-`search` returns the newest matches first as a JSON array. The default limit is 100. All terms must match in the session or its linked subagent runs. Quote multi-word phrases and put flags before terms.
+`search` returns the newest matches first as a JSON array. The default limit is 100. All terms must match in the session or its linked subagent runs. Quote multi-word phrases and put flags before terms. Term matches include one `excerpt` with the message `role` and `text`, up to 80 characters before and after the match. Use `match_start` (inclusive) and `match_end` (exclusive) as Unicode character offsets into `text`.
 
 | Search flag | Effect |
 | --- | --- |

@@ -264,6 +264,13 @@ func TestSubagentSearch(t *testing.T) {
 	if len(rows) != 1 || rows[0].Path != parent || !rows[0].hasSubagentMatch {
 		t.Fatalf("children should share one parent result: %+v", rows)
 	}
+	excerpts, err := searchExcerpts(ctx, db, rows, []string{"unique result"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := excerpts[rows[0].ID]; got == nil || got.Role != "assistant" || !strings.HasPrefix(got.Text, "unique result and shared result") {
+		t.Fatalf("expected a child message excerpt on the parent result: %+v", got)
+	}
 	data := preview(rows[0], "unique result")
 	frame := layoutTranscript(ctx, data, "unique result", 80, pickerTheme(true), nil)
 	if !frame.onlySubagents || len(frame.matches) != 2 || frame.bestMatch < 0 ||

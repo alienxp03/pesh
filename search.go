@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const searchUsage = "pesh search [--source all|pi|codex] [--cwd DIR] [--repo DIR] [--archived] [--since TIME] [--until TIME] [--limit N] [TERM ...]"
@@ -30,7 +31,15 @@ type sessionResult struct {
 
 type searchResult struct {
 	sessionResult
-	SubagentMatch bool `json:"subagent_match"`
+	SubagentMatch bool           `json:"subagent_match"`
+	Excerpt       *searchExcerpt `json:"excerpt,omitempty"`
+}
+
+type searchExcerpt struct {
+	Role       string `json:"role"`
+	Text       string `json:"text"`
+	MatchStart int    `json:"match_start"`
+	MatchEnd   int    `json:"match_end"`
 }
 
 func sessionOutput(row session) sessionResult {
@@ -105,6 +114,7 @@ func runSearch(ctx context.Context, args []string, out io.Writer) error {
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		_, err := fmt.Fprintln(out, "Usage: "+searchUsage+`
 Search local sessions and write a JSON array with the newest matches first.
+Term matches include one excerpt with up to 80 characters on each side.
 All terms must match. Quote a phrase to match it as a unit.
 Provide a term, a folder or repo, or a time bound. Put flags before terms.
 --limit N sets the maximum result count (default 100).
@@ -189,11 +199,93 @@ Use the source and ID from a search result in the show command.`)
 	if err != nil {
 		return err
 	}
+	excerpts, err := searchExcerpts(ctx, db, rows, terms, scope.includeArchive)
+	if err != nil {
+		return err
+	}
 	results := make([]searchResult, 0, len(rows))
 	for _, row := range rows {
-		results = append(results, searchResult{sessionResult: sessionOutput(row), SubagentMatch: row.hasSubagentMatch})
+		results = append(results, searchResult{
+			sessionResult: sessionOutput(row), SubagentMatch: row.hasSubagentMatch, Excerpt: excerpts[row.ID],
+		})
 	}
 	return json.NewEncoder(out).Encode(results)
+}
+
+func searchExcerpts(ctx context.Context, db *sql.DB, sessions []session, terms []string, includeArchive bool) (map[int64]*searchExcerpt, error) {
+	if len(sessions) == 0 || len(terms) == 0 {
+		return nil, nil
+	}
+	ids := make([]int64, len(sessions))
+	for i, session := range sessions {
+		ids[i] = session.ID
+	}
+	encodedIDs, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	phrases := make([]string, len(terms))
+	for i, term := range terms {
+		phrases[i] = matchPhrase(term)
+	}
+	encodedPhrases, err := json.Marshal(phrases)
+	if err != nil {
+		return nil, err
+	}
+	// Prefer conversation text (including child runs), then the message that
+	// matches the most terms. Load text only for the selected rows.
+	rows, err := db.QueryContext(ctx, `WITH candidates AS (
+	 SELECT coalesce(s.parent_id,s.id) AS session_id,m.id AS message_id,m.role,
+	  row_number() OVER (PARTITION BY coalesce(s.parent_id,s.id)
+	   ORDER BY m.role='title',count(*) DESC,m.id) AS position
+	 FROM json_each(?) term CROSS JOIN search CROSS JOIN messages m ON m.id=search.rowid
+	 CROSS JOIN sessions s ON s.id=m.session_id
+	 WHERE search MATCH term.value AND (s.archived=0 OR ?)
+	 AND coalesce(s.parent_id,s.id) IN (SELECT value FROM json_each(?))
+	 GROUP BY m.id
+	), picked AS MATERIALIZED (
+	 SELECT session_id,message_id,role FROM candidates WHERE position=1
+	)
+	SELECT picked.session_id,picked.role,highlight(search,0,?,?)
+	FROM picked CROSS JOIN search ON search.rowid=picked.message_id WHERE search MATCH ?`,
+		string(encodedPhrases), includeArchive, string(encodedIDs), matchOpen, matchClose, strings.Join(phrases, " OR "))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	excerpts := make(map[int64]*searchExcerpt, len(sessions))
+	for rows.Next() {
+		var id int64
+		var role, marked string
+		if err := rows.Scan(&id, &role, &marked); err != nil {
+			return nil, err
+		}
+		if excerpt := excerptAroundMatch(marked, role); excerpt != nil {
+			excerpts[id] = excerpt
+		}
+	}
+	return excerpts, rows.Err()
+}
+
+func excerptAroundMatch(marked, role string) *searchExcerpt {
+	const contextChars = 80
+	before, rest, ok := strings.Cut(marked, matchOpen)
+	if !ok {
+		return nil
+	}
+	match, after, ok := strings.Cut(rest, matchClose)
+	if !ok {
+		return nil
+	}
+	after = strings.ReplaceAll(strings.ReplaceAll(after, matchOpen, ""), matchClose, "")
+	if chars := []rune(before); len(chars) > contextChars {
+		before = "…" + string(chars[len(chars)-contextChars:])
+	}
+	if chars := []rune(after); len(chars) > contextChars {
+		after = string(chars[:contextChars]) + "…"
+	}
+	start := utf8.RuneCountInString(before)
+	return &searchExcerpt{Role: role, Text: before + match + after, MatchStart: start, MatchEnd: start + utf8.RuneCountInString(match)}
 }
 
 func openCLIIndex(ctx context.Context, source, cwd string) (*sql.DB, error) {
