@@ -69,7 +69,7 @@ This installs `~/.agents/skills/pesh/SKILL.md`. Invoke it with `$pesh`, or ask C
 
 Pi sessions default to `~/.pi/agent/sessions`. Override that with `PI_CODING_AGENT_DIR` or `PI_CODING_AGENT_SESSION_DIR`. Codex history comes from SQLite under `CODEX_HOME` (default `~/.codex`) or `CODEX_SQLITE_HOME`. pesh can read local rollout logs when SQLite history is unavailable or a linked run has no projected text.
 
-Both sources share a local SQLite search cache under `~/Library/Caches/pesh` on macOS or `$XDG_CACHE_HOME/pesh` if set. The cache contains conversation text. The first run builds the index and later runs refresh changed sessions. Results may be incomplete while **Indexing…** is visible.
+Both sources share a local SQLite search cache under `~/Library/Caches/pesh` on macOS or `$XDG_CACHE_HOME/pesh` if set. The cache contains conversation text. The first run builds the index and later runs refresh changed sessions. For Pi, pesh skips tool output and commits the first session before it batches the rest. Picker results may be incomplete while **Indexing…** is visible. `pesh search` waits for the refresh to finish before it returns JSON.
 
 ## Development
 

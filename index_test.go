@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,6 +46,86 @@ func writeSession(t *testing.T, path, cwd, name, prompt, reply string) {
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestParsePiRecords(t *testing.T) {
+	const envelope = `{"type":"message","id":"a","parentId":"b","timestamp":"2026-01-01T00:00:00Z","message":`
+	longReply := strings.Repeat("reply ", 20_000)
+	log := strings.Join([]string{
+		`{"cwd":"/demo","type":"session","id":"session-id"}`,
+		envelope + `{"role":"toolResult","content":"` + strings.Repeat("ignored", 50_000) + `"}}`,
+		envelope + `{"role":"assistant","content":"` + longReply + `"}}`,
+		`{ "message": { "content": "reordered", "role": "user" }, "type": "message" }`,
+		`{"type":"message","message":{"role":"user","content":"toolResult is a word, not a role"}}`,
+		`{"type":"message","message":{"role":"toolResult","content":"also ignored"}}`,
+		envelope + `{"role":"toolResult","content":"truncated`,
+	}, "\n")
+	cwd, title, id, messages, err := parseSession(context.Background(), strings.NewReader(log))
+	if err != nil || cwd != "/demo" || title != "reordered" || id != "session-id" {
+		t.Fatalf("header = %q, %q, %q; err = %v", cwd, title, id, err)
+	}
+	if len(messages) != 3 || messages[0].text != longReply || messages[0].sentAt == 0 ||
+		messages[1].text != "reordered" || messages[2].text != "toolResult is a word, not a role" {
+		t.Fatalf("unexpected visible messages: %d", len(messages))
+	}
+	reader := bufio.NewReaderSize(strings.NewReader(envelope+`{"role":"toolResult","content":"`+longReply), 256)
+	if record, err := readPiRecord(context.Background(), reader); record != nil || err != io.EOF {
+		t.Fatalf("large tool record: length = %d, err = %v", len(record), err)
+	}
+}
+
+func BenchmarkParsePiToolResult(b *testing.B) {
+	log := `{"type":"session","cwd":"/demo"}` + "\n" +
+		`{"type":"message","id":"a","parentId":"b","timestamp":"2026-01-01T00:00:00Z","message":{"role":"toolResult","content":"` +
+		strings.Repeat("tool output ", 100_000) + `"}}` + "\n"
+	b.SetBytes(int64(len(log)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, _, _, err := parseSession(context.Background(), strings.NewReader(log)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestPiBatchPublishesFirstSessionAndIsolatesWriteErrors(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := openIndex(ctx, filepath.Join(dir, "index.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	root := filepath.Join(dir, "sessions")
+	timeBase := time.Unix(100, 0)
+	for i, name := range []string{"first", "broken", "last"} {
+		path := filepath.Join(root, name+".jsonl")
+		writeSession(t, path, dir, name, "shared phrase", "reply")
+		modified := timeBase.Add(-time.Duration(i) * time.Second)
+		if err := os.Chtimes(path, modified, modified); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`CREATE TRIGGER reject_session BEFORE INSERT ON sessions
+	 WHEN new.title='broken' BEGIN SELECT RAISE(ABORT,'test write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	var counts []int
+	err = syncIndex(ctx, db, root, dir, func(busy bool) {
+		if busy {
+			return
+		}
+		rows, err := searchSessions(ctx, db, "shared phrase", searchScope{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts = append(counts, len(rows))
+	})
+	if err == nil || !strings.Contains(err.Error(), "broken.jsonl") {
+		t.Fatalf("missing write error: %v", err)
+	}
+	if len(counts) != 2 || counts[0] != 1 || counts[1] != 2 {
+		t.Fatalf("searchable sessions after each commit: %v", counts)
 	}
 }
 

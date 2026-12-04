@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -302,7 +303,7 @@ func parseSession(ctx context.Context, source io.Reader) (cwd, title, nativeID s
 		if err := ctx.Err(); err != nil {
 			return "", "", "", nil, err
 		}
-		line, readErr := r.ReadBytes('\n')
+		line, readErr := readPiRecord(ctx, r)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return "", "", "", nil, readErr
 		}
@@ -358,6 +359,57 @@ func parseSession(ctx context.Context, source io.Reader) (cwd, title, nativeID s
 		title = first
 	}
 	return cwd, title, nativeID, messages, nil
+}
+
+// Pi writes compact records with the envelope fields in this order. Other
+// layouts still go through JSON decoding. Skip tool output before copying or
+// decoding the payload, which can be several MiB on a single line.
+func piToolResult(line []byte) bool {
+	line, ok := bytes.CutPrefix(line, []byte(`{"type":"message","id":`))
+	if !ok {
+		return false
+	}
+	for _, next := range []string{`,"parentId":`, `,"timestamp":`, `,"message":`} {
+		if bytes.HasPrefix(line, []byte(`null`)) {
+			line = line[len(`null`):]
+		} else {
+			if len(line) == 0 || line[0] != '"' {
+				return false
+			}
+			value, rest, found := bytes.Cut(line[1:], []byte(`"`))
+			if !found || bytes.ContainsRune(value, '\\') {
+				return false
+			}
+			line = rest
+		}
+		line, ok = bytes.CutPrefix(line, []byte(next))
+		if !ok {
+			return false
+		}
+	}
+	return bytes.HasPrefix(line, []byte(`{"role":"toolResult",`)) ||
+		bytes.HasPrefix(line, []byte(`{"role":"toolResult"}`))
+}
+
+func readPiRecord(ctx context.Context, r *bufio.Reader) ([]byte, error) {
+	line, err := r.ReadSlice('\n')
+	keep := !piToolResult(line)
+	if keep && err != bufio.ErrBufferFull {
+		return line, err
+	}
+	var record []byte
+	for {
+		if keep {
+			record = append(record, line...)
+		}
+		if err != bufio.ErrBufferFull {
+			return record, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		line, err = r.ReadSlice('\n')
+	}
 }
 
 func parseMessageTime(raw json.RawMessage) int64 {
@@ -429,54 +481,67 @@ func shortDisplayTitle(title string) string {
 	return title
 }
 
-func updateSession(ctx context.Context, db *sql.DB, file sessionFile, backfill bool) (bool, error) {
+type parsedSession struct {
+	sessionFile
+	cwd, title, nativeID string
+	messages             []message
+}
+
+func parseSessionFile(ctx context.Context, file sessionFile) (*parsedSession, error) {
 	source, err := os.Open(file.path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer source.Close()
 	cwd, title, nativeID, messages, err := parseSession(ctx, io.LimitReader(source, file.stamp.size))
-	if err != nil {
-		return false, err
-	}
-	if !filepath.IsAbs(cwd) {
-		return false, nil
-	}
-	if backfill {
-		written, err := backfillMessageTimes(ctx, db, file, nativeID, messages)
-		if !errors.Is(err, errMessageLayoutChanged) {
-			return written, err
-		}
+	if err != nil || !filepath.IsAbs(cwd) {
+		return nil, err
 	}
 	if title == "" {
 		title = "Untitled session"
 	}
+	return &parsedSession{file, cwd, shortDisplayTitle(title), nativeID, messages}, nil
+}
+
+func writePiSessions(ctx context.Context, db *sql.DB, sessions []*parsedSession) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
+	written := false
+	for _, s := range sessions {
+		ok, err := s.write(ctx, tx)
+		if err != nil {
+			return false, err
+		}
+		written = written || ok
+	}
+	return written, tx.Commit()
+}
+
+func (s *parsedSession) write(ctx context.Context, tx *sql.Tx) (bool, error) {
 	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO sessions(path,cwd,title,mtime,size,native_id,has_message_times,parent_id)
+	err := tx.QueryRowContext(ctx, `INSERT INTO sessions(path,cwd,title,mtime,size,native_id,has_message_times,parent_id)
  SELECT ?,?,?,?,?,?,1,p.id FROM (SELECT 1) LEFT JOIN sessions p ON p.path=? AND p.parent_id IS NULL
  WHERE ?='' OR p.id IS NOT NULL
  ON CONFLICT(path) DO UPDATE SET cwd=excluded.cwd,title=excluded.title,mtime=excluded.mtime,size=excluded.size,
  native_id=excluded.native_id,has_message_times=1,parent_id=excluded.parent_id
  WHERE excluded.mtime >= sessions.mtime RETURNING id`,
-		file.path, cwd, shortDisplayTitle(title), file.stamp.mtime, file.stamp.size, nativeID, file.parent, file.parent).Scan(&id)
+		s.path, s.cwd, s.title, s.stamp.mtime, s.stamp.size, s.nativeID, s.parent, s.parent).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if err := replaceMessages(ctx, tx, id, messages); err != nil {
+	if err := replaceMessages(ctx, tx, id, s.messages); err != nil {
 		return false, err
 	}
-	return true, tx.Commit()
+	return true, nil
 }
 
 func replaceMessages(ctx context.Context, tx *sql.Tx, id int64, messages []message) error {
@@ -642,6 +707,36 @@ func syncIndex(ctx context.Context, db *sql.DB, root, cwd string, notify func(bo
 			notify(true)
 		}
 	}
+	const batchSize, batchBytes = 32, 64 << 20
+	batch := make([]*parsedSession, 0, batchSize)
+	var inputBytes int64
+	var published bool
+	result := func(path string, written bool, err error) {
+		if err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("index %s: %w", filepath.Base(path), err)
+		}
+		if written && err == nil {
+			published = true
+			notify(false)
+		}
+	}
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		written, err := writePiSessions(ctx, db, batch)
+		if err == nil || len(batch) == 1 || ctx.Err() != nil {
+			result(batch[0].path, written, err)
+		} else {
+			// The batch rolled back. Isolate a bad session without dropping its neighbors.
+			for i, s := range batch {
+				written, err := writePiSessions(ctx, db, batch[i:i+1])
+				result(s.path, written, err)
+			}
+		}
+		clear(batch)
+		batch, inputBytes = batch[:0], 0
+	}
 	for _, file := range files {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -653,14 +748,30 @@ func syncIndex(ctx context.Context, db *sql.DB, root, cwd string, notify func(bo
 			continue
 		}
 		changed()
-		written, err := updateSession(ctx, db, file, unchanged)
-		if err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("index %s: %w", filepath.Base(file.path), err)
+		if inputBytes+file.stamp.size > batchBytes {
+			flush()
 		}
-		if written && err == nil {
-			notify(false)
+		s, err := parseSessionFile(ctx, file)
+		if s == nil {
+			result(file.path, false, err)
+			continue
+		}
+		if unchanged {
+			flush()
+			written, err := backfillMessageTimes(ctx, db, file, s.nativeID, s.messages)
+			if !errors.Is(err, errMessageLayoutChanged) {
+				result(file.path, written, err)
+				continue
+			}
+		}
+		batch = append(batch, s)
+		inputBytes += file.stamp.size
+		// Publish the first result before parsing more files or collecting a batch.
+		if !published || len(batch) == batchSize || inputBytes >= batchBytes {
+			flush()
 		}
 	}
+	flush()
 	for path := range known {
 		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 			continue
