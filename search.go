@@ -21,6 +21,7 @@ const searchUsage = "pesh search [--source all|pi|codex] [--cwd DIR] [--repo DIR
 
 type sessionResult struct {
 	Source   string    `json:"source"`
+	Origin   string    `json:"origin,omitempty"`
 	ID       string    `json:"id"`
 	Title    string    `json:"title"`
 	CWD      string    `json:"cwd"`
@@ -44,7 +45,7 @@ type searchExcerpt struct {
 
 func sessionOutput(row session) sessionResult {
 	result := sessionResult{
-		Source: row.Source, ID: row.NativeID, Title: row.Title, CWD: row.CWD,
+		Source: row.Source, Origin: row.Origin, ID: row.NativeID, Title: row.Title, CWD: row.CWD,
 		Modified: row.Modified.UTC(), Archived: row.Archived,
 	}
 	if row.Source == sourcePi {

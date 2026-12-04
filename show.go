@@ -84,7 +84,7 @@ Example: pesh show --source codex ID --last 20`)
 func findSession(ctx context.Context, tx *sql.Tx, scope searchScope, reference string) (session, error) {
 	// Check indexed IDs and exact Pi paths first. Read the header only for
 	// Pi entries from older caches that predate indexed IDs.
-	const query = `SELECT id,path,cwd,title,mtime,source,native_id,archived FROM sessions
+	const query = `SELECT id,path,cwd,title,mtime,source,native_id,archived,origin FROM sessions
 	 WHERE (?='' OR source=?) AND (archived=0 OR ?)
 	 AND (native_id=? OR (source='pi' AND (path=? OR native_id='')))
 	 ORDER BY (native_id=? OR path=?) DESC,mtime DESC,id DESC`
@@ -96,7 +96,7 @@ func findSession(ctx context.Context, tx *sql.Tx, scope searchScope, reference s
 	for rows.Next() {
 		var row session
 		var modified int64
-		if err := rows.Scan(&row.ID, &row.Path, &row.CWD, &row.Title, &modified, &row.Source, &row.NativeID, &row.Archived); err != nil {
+		if err := rows.Scan(&row.ID, &row.Path, &row.CWD, &row.Title, &modified, &row.Source, &row.NativeID, &row.Archived, &row.Origin); err != nil {
 			return session{}, err
 		}
 		if row.Source == sourcePi && row.NativeID == "" {

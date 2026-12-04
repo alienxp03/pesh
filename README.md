@@ -23,17 +23,48 @@ Run `brew update` if the formula is missing. The binary includes SQLite. To resu
 | `/` | Search session names, prompts, and replies. Type at least three characters. |
 | `Enter` / `Esc` while searching | Apply or cancel the query |
 | `j` / `k` or `↑` / `↓` | Select a session |
-| `Tab` | Cycle Folder, Repo, and Global. Keep the query. |
+| `Tab` / `Shift+Tab` | Cycle Folder, Repo, and Global forward / backward. Keep the query. |
 | `s` | Cycle All, Pi, and Codex |
 | `a` | Toggle archived Codex sessions |
 | `n` / `N` | Jump to the next or previous match in the preview |
 | `Ctrl+D` / `Ctrl+U` | Scroll the preview by half a page |
-| `Enter` in Normal mode | Resume the selected session |
+| `Enter` in Normal mode | Resume the selected session without moving your shell |
+| `c` in Normal mode | Resume and move your shell to the session folder when it exits (requires setup below) |
 | `y` / `Y` | Copy the session ID or resume command |
 | `?` | Show all hotkeys |
 | `q` / `Esc` in Normal mode | Quit |
 
 Repo includes subfolders and linked Git worktrees. Global groups sessions by project or folder. Search includes linked subagent runs and shows their matches under the parent session. Unarchive a Codex session before resuming it.
+
+### Switch to a running session
+
+A launcher can set `PESH_SWITCH_COMMAND` to an executable and start `pesh -g --switch`. In this mode, Enter sends one JSON object on stdin, with the same fields as `pesh show` and up to 20 recent messages. The executable runs without a shell. Exit zero to close the picker after switching. On failure, print a short reason to stderr; Pesh stays open and does not resume. The `c` shortcut is disabled in this mode.
+
+Plain `pesh` ignores `PESH_SWITCH_COMMAND` and resumes as usual. The footer shows the selected Codex session’s origin. When known, the JSON includes `origin: "app"` or `origin: "cli"`, which a switch handler can use to choose where to open it.
+
+### Keep the session folder after resume
+
+For Bash or Zsh, add this function to `~/.bashrc` or `~/.zshrc`, then start a new shell:
+
+```sh
+pesh() {
+    local tmp dir='' rc=0
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/pesh.XXXXXXXX") || return 1
+    PESH_CHDIR_FILE="$tmp/cwd" command pesh "$@" || rc=$?
+    if [ "$rc" -eq 0 ] && [ -f "$tmp/cwd" ]; then
+        IFS= read -r -d '' dir < "$tmp/cwd" || dir=''
+    fi
+    rm -f -- "$tmp/cwd"
+    rmdir -- "$tmp"
+    if [ -n "$dir" ]; then
+        builtin cd -- "$dir"
+    else
+        return "$rc"
+    fi
+}
+```
+
+Press `c` instead of `Enter`. The shell moves only after Pi or Codex exits successfully. Quitting the picker does not move the shell.
 
 ## JSON CLI
 

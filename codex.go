@@ -23,11 +23,11 @@ type codexSource struct {
 }
 
 type codexThread struct {
-	id, parent, path, cwd, title      string
-	updated, recency, offset, ordinal int64
-	archived                          bool
-	subagent                          bool
-	stamp                             stamp
+	id, parent, path, cwd, title, origin string
+	updated, recency, offset, ordinal    int64
+	archived                             bool
+	subagent                             bool
+	stamp                                stamp
 }
 
 func codexKey(id string) string {
@@ -71,12 +71,37 @@ func (src codexSource) open(ctx context.Context) (*sql.DB, error) {
 	return db, nil
 }
 
+func codexOrigin(source, originator string) string {
+	switch originator {
+	case "Codex Desktop", "codex_work_desktop":
+		return "app"
+	case "codex-tui":
+		return "cli"
+	}
+	switch source {
+	case `{"custom":"chatgpt"}`:
+		return "app"
+	case "cli":
+		return "cli"
+	}
+	return ""
+}
+
 func codexCatalog(ctx context.Context, tx *sql.Tx) (map[string]codexThread, error) {
+	var hasOriginator bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='originator')`).Scan(&hasOriginator); err != nil {
+		return nil, err
+	}
+	originatorColumn := `''`
+	if hasOriginator {
+		originatorColumn = `coalesce(t.originator,'')`
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT t.id, coalesce(e.parent_thread_id,''), coalesce(t.rollout_path,''), coalesce(t.cwd,''),
 	 coalesce(nullif(trim(t.name),''),trim(t.title),''), coalesce(t.updated_at_ms,t.updated_at*1000),
 	 coalesce(t.recency_at_ms,t.updated_at_ms,t.updated_at*1000), t.archived,
 	 coalesce(p.next_rollout_byte_offset,-1),coalesce(p.next_rollout_ordinal,-1),
-	 CASE WHEN json_valid(t.source) THEN json_type(t.source,'$.subagent') IS NOT NULL ELSE 0 END
+	 CASE WHEN json_valid(t.source) THEN json_type(t.source,'$.subagent') IS NOT NULL ELSE 0 END,
+	 coalesce(t.source,''), `+originatorColumn+`
 	 FROM threads t LEFT JOIN thread_spawn_edges e ON e.child_thread_id=t.id
 	 LEFT JOIN history.thread_history_projection_state p ON p.thread_id=t.id`)
 	if err != nil {
@@ -86,12 +111,14 @@ func codexCatalog(ctx context.Context, tx *sql.Tx) (map[string]codexThread, erro
 	threads := map[string]codexThread{}
 	for rows.Next() {
 		var t codexThread
+		var source, originator string
 		if err := rows.Scan(&t.id, &t.parent, &t.path, &t.cwd, &t.title, &t.updated, &t.recency, &t.archived,
-			&t.offset, &t.ordinal, &t.subagent); err != nil {
+			&t.offset, &t.ordinal, &t.subagent, &source, &originator); err != nil {
 			return nil, err
 		}
 		if isCodexID(t.id) && filepath.IsAbs(t.cwd) {
 			t.cwd = filepath.Clean(t.cwd)
+			t.origin = codexOrigin(source, originator)
 			threads[t.id] = t
 		}
 	}
@@ -150,8 +177,8 @@ func topCodexParent(thread codexThread, threads map[string]codexThread) string {
 }
 
 func (t codexThread) revision() string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q %q %q %q %v %v %d %d %d %d %d %d",
-		t.path, t.parent, t.cwd, t.title, t.archived, t.subagent, t.updated, t.recency, t.offset, t.ordinal, t.stamp.mtime, t.stamp.size))))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q %q %q %q %q %v %v %d %d %d %d %d %d",
+		t.path, t.parent, t.cwd, t.title, t.origin, t.archived, t.subagent, t.updated, t.recency, t.offset, t.ordinal, t.stamp.mtime, t.stamp.size))))
 }
 
 type codexChange struct {
@@ -256,13 +283,13 @@ func updateCodexThread(ctx context.Context, tx, history *sql.Tx, change codexCha
 	}
 	key, parentKey := codexKey(thread.id), codexKey(thread.parent)
 	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO sessions(path,cwd,title,mtime,size,has_message_times,parent_id,source,native_id,archived,source_revision)
-	 SELECT ?,?,?,?,0,1,p.id,'codex',?,?,? FROM (SELECT 1) LEFT JOIN sessions p ON p.path=? AND p.parent_id IS NULL
+	err = tx.QueryRowContext(ctx, `INSERT INTO sessions(path,cwd,title,mtime,size,has_message_times,parent_id,source,native_id,archived,source_revision,origin)
+	 SELECT ?,?,?,?,0,1,p.id,'codex',?,?,?,? FROM (SELECT 1) LEFT JOIN sessions p ON p.path=? AND p.parent_id IS NULL
 	 WHERE ?='' OR p.id IS NOT NULL
 	 ON CONFLICT(path) DO UPDATE SET cwd=excluded.cwd,title=excluded.title,mtime=excluded.mtime,parent_id=excluded.parent_id,
-	 archived=excluded.archived,source_revision=excluded.source_revision
+	 archived=excluded.archived,source_revision=excluded.source_revision,origin=excluded.origin
 	 WHERE sessions.source_revision=? RETURNING id`, key, thread.cwd, shortDisplayTitle(title), time.UnixMilli(thread.recency).UnixNano(),
-		thread.id, thread.archived, change.revision, parentKey, parentKey, change.previous).Scan(&id)
+		thread.id, thread.archived, change.revision, thread.origin, parentKey, parentKey, change.previous).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

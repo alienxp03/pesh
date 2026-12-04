@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -37,23 +39,23 @@ func TestVimModeUsesSeparateNavigationAndSearchKeys(t *testing.T) {
 	if !m.searchMode || !m.input.Focused() {
 		t.Fatal("slash did not enter Search mode")
 	}
-	for _, ch := range "jq/k" {
+	for _, ch := range "jq/kc" {
 		key(ch, string(ch))
 	}
-	if m.input.Value() != "jq/k" || m.cursor != 0 {
+	if m.input.Value() != "jq/kc" || m.cursor != 0 {
 		t.Fatalf("search text: %q", m.input.Value())
 	}
 	m.pending = false // Results are ready, so Enter would otherwise resume a row.
-	if cmd := key(tea.KeyEnter, ""); cmd != nil || m.searchMode || m.input.Focused() || m.input.Value() != "jq/k" {
+	if cmd := key(tea.KeyEnter, ""); cmd != nil || m.searchMode || m.input.Focused() || m.input.Value() != "jq/kc" {
 		t.Fatal("Enter did not apply the query without resuming")
 	}
 	key('/', "/")
 	key('x', "x")
-	if cmd := key(tea.KeyEsc, ""); cmd == nil || m.searchMode || m.input.Focused() || m.input.Value() != "jq/k" {
+	if cmd := key(tea.KeyEsc, ""); cmd == nil || m.searchMode || m.input.Focused() || m.input.Value() != "jq/kc" {
 		t.Fatal("Esc did not cancel the edit and restore the confirmed query")
 	}
 	key(tea.KeyTab, "")
-	if m.location != scopeGlobal || m.input.Value() != "jq/k" || m.searchMode {
+	if m.location != scopeGlobal || m.input.Value() != "jq/kc" || m.searchMode {
 		t.Fatal("scope change did not keep Normal mode and the query")
 	}
 	for _, quit := range []struct {
@@ -124,22 +126,82 @@ func TestPickerRepoScopeAndFilters(t *testing.T) {
 	check(press('s', "s"), scopeRepo, 3, "archive", "branch", "main")
 	check(press(tea.KeyTab, ""), scopeGlobal, 100, "outside-104")
 	check(press(tea.KeyTab, ""), scopeFolder, 1, "main")
+
+	back := func() tea.Cmd {
+		_, cmd := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab, Mod: tea.ModShift}))
+		return cmd
+	}
+	check(back(), scopeGlobal, 100, "outside-104")
+	check(back(), scopeRepo, 3, "archive", "branch", "main")
+	check(back(), scopeFolder, 1, "main")
+
+	// Without a Git repo, the reverse cycle skips Repo even in Search mode.
+	m.project = projectRef{}
+	m.searchMode = true
+	check(back(), scopeGlobal, 100, "outside-104")
+	check(back(), scopeFolder, 1, "main")
+	if !m.searchMode {
+		t.Fatal("Shift+Tab closed Search mode")
+	}
 }
 
 func TestFastDoubleEnterQueuesOnlyNormalModeResume(t *testing.T) {
 	m := &picker{input: textinput.New(), pending: true, searchMode: true}
 	enter := tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter})
 	m.Update(enter)
-	if m.searchMode || m.resumeAfterList {
+	if m.searchMode || m.resumeAfterList != resumeNone {
 		t.Fatal("applying the search queued a resume")
 	}
 	m.Update(enter)
-	if !m.resumeAfterList {
+	if m.resumeAfterList != resumeOnly {
 		t.Fatal("normal Enter was lost while waiting for results")
 	}
 	m.enterSearch()
-	if m.resumeAfterList {
+	if m.resumeAfterList != resumeNone {
 		t.Fatal("reopening search did not cancel the queued resume")
+	}
+}
+
+func TestChangeDirShortcutRequiresShellWrapper(t *testing.T) {
+	m := &picker{pending: true}
+	key := tea.KeyPressMsg(tea.Key{Code: 'c', Text: "c"})
+	if _, cmd := m.Update(key); cmd != nil || m.resumeAfterList != resumeNone || m.err == nil {
+		t.Fatal("c should report missing shell setup instead of resuming")
+	}
+	m.chdirFile = filepath.Join(t.TempDir(), "cwd")
+	m.Update(key)
+	if m.resumeAfterList != resumeAndChangeDir {
+		t.Fatal("c did not queue resume with a folder change")
+	}
+}
+
+func TestResumeShellHandoff(t *testing.T) {
+	folder := filepath.Join(t.TempDir(), "session's folder\n")
+	for _, tt := range []struct {
+		name string
+		msg  resumeMsg
+		quit bool
+		want string
+	}{
+		{name: "plain resume", quit: true},
+		{name: "failed resume", msg: resumeMsg{err: errors.New("resume failed"), cwd: folder}},
+		{name: "change folder", msg: resumeMsg{cwd: folder}, quit: true, want: folder + "\x00"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &picker{chdirFile: filepath.Join(t.TempDir(), "cwd")}
+			_, cmd := m.Update(tt.msg)
+			if (cmd != nil) != tt.quit {
+				t.Fatalf("quit command present: %t, want %t", cmd != nil, tt.quit)
+			}
+			got, err := os.ReadFile(m.chdirFile)
+			if tt.want == "" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected handoff: %q, %v", got, err)
+				}
+			} else if err != nil || string(got) != tt.want {
+				t.Fatalf("handoff: got %q, %v; want %q", got, err, tt.want)
+			}
+		})
 	}
 }
 
@@ -198,7 +260,7 @@ func TestHotkeysPopupKeepsThePickerVisible(t *testing.T) {
 	m := &picker{width: 120, height: 32, helpOpen: true, input: textinput.New(), cwd: "/demo/checkout", rows: []session{{Title: "Existing row"}}}
 	m.preview.lines = []string{"Existing conversation"}
 	text := ansi.Strip(m.render())
-	for _, label := range []string{"pesh · /demo/checkout", "Existing row", "Sessions", "? help", "Hotkeys", "Copy session ID"} {
+	for _, label := range []string{"pesh [Folder] Global", "/demo/checkout", "[Normal]", "Existing row", "Sessions", "? help", "Hotkeys", "Copy session ID"} {
 		if !strings.Contains(text, label) {
 			t.Fatalf("popup obscured %q", label)
 		}
@@ -218,17 +280,19 @@ func TestHotkeysPopupKeepsThePickerVisible(t *testing.T) {
 func TestHeaderShowsScopeOnOneLine(t *testing.T) {
 	t.Setenv("HOME", "/home/demo")
 	m := &picker{cwd: "/home/demo/workspace/aurora", input: textinput.New(), width: 80, height: 24}
-	head := func() string { return strings.TrimSpace(ansi.Strip(strings.SplitN(m.render(), "\n", 2)[0])) }
-	if got := head(); got != "pesh · ~/workspace/aurora" {
+	head := func() string {
+		return strings.Join(strings.Fields(ansi.Strip(strings.SplitN(m.render(), "\n", 2)[0])), " ")
+	}
+	if got := head(); got != "pesh [Folder] Global ~/workspace/aurora [Normal]" {
 		t.Fatalf("current header: %q", got)
 	}
 	m.location = scopeGlobal
-	if got := head(); got != "pesh · Global" {
+	if got := head(); got != "pesh Folder [Global] [Normal]" {
 		t.Fatalf("global header: %q", got)
 	}
-	m.location, m.project.name = scopeRepo, "aurora"
+	m.location, m.project = scopeRepo, projectRef{key: "git:aurora", name: "aurora"}
 	m.scope = searchScope{source: sourceCodex, includeArchive: true}
-	if got := head(); got != "pesh · Repo · aurora · Codex · +Archived" {
+	if got := head(); got != "pesh Folder [Repo] Global Codex · +Archived · aurora [Normal]" {
 		t.Fatalf("repo header: %q", got)
 	}
 }

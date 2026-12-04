@@ -11,6 +11,7 @@ var hotkeys = [...]struct{ key, description string }{
 	{"j / k", "Select next / previous session"},
 	{"/", "Edit the search query"},
 	{"Enter", "Resume selected session"},
+	{"c", "Resume and move shell (wrapper needed)"},
 	{"n / N", "Next / previous search match"},
 	{"Ctrl+D / U", "Scroll preview half a page"},
 	{"y", "Copy session ID"},
@@ -23,7 +24,7 @@ var hotkeys = [...]struct{ key, description string }{
 	{"Enter", "Apply the query"},
 	{"Esc", "Cancel edits"},
 	{"", "Either mode"},
-	{"Tab", "Cycle Folder / Repo / Global"},
+	{"Tab / Shift+Tab", "Cycle Folder / Repo / Global forward / backward"},
 	{"↑ / ↓", "Select next / previous session"},
 	{"PgUp / PgDn", "Scroll the preview by one page"},
 }
@@ -44,7 +45,16 @@ func (m *picker) renderHelp(base string, g geometry, t theme) string {
 			body = append(body, t.muted.Bold(true).Render(item.description))
 			continue
 		}
-		body = append(body, t.accent.Render(padded(item.key, 13))+item.description)
+		description := item.description
+		if m.switchCommand != "" {
+			switch description {
+			case "Resume selected session":
+				description = "Switch to selected session"
+			case "Resume and move shell (wrapper needed)":
+				description = "Unavailable in switch mode"
+			}
+		}
+		body = append(body, t.accent.Render(padded(item.key, 13))+description)
 	}
 	footer := keyHint(t, "Esc / ?", "close")
 	if room < len(hotkeys) {

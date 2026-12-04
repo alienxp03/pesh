@@ -20,7 +20,10 @@ import (
 	"unicode/utf8"
 )
 
-const indexVersion = 4
+const indexVersion = 5
+
+// Keep this cache filename generation stable for in-place schema migrations.
+const indexCacheGeneration = 4
 const maxDisplayTitleRunes = 160
 const defaultSearchLimit = 100
 
@@ -60,6 +63,7 @@ type session struct {
 	ID               int64
 	Path, CWD, Title string
 	Source, NativeID string
+	Origin           string
 	Modified         time.Time
 	Archived         bool
 	sourceRevision   string
@@ -169,9 +173,14 @@ func setupSchema(ctx context.Context, db *sql.DB) error {
 		 CREATE INDEX session_source ON sessions(source,mtime DESC);`); err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", indexVersion)); err != nil {
+	}
+	if version < 5 {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", indexVersion)); err != nil {
+		return err
 	}
 	_, err = conn.ExecContext(ctx, `COMMIT`)
 	return err
@@ -814,7 +823,7 @@ func searchSessionTerms(ctx context.Context, db *sql.DB, terms []string, scope s
 	if scope.repoFolders != nil && len(scope.repoFolders) == 0 {
 		return nil, nil
 	}
-	const columns = `s.id,s.path,s.cwd,s.title,s.mtime,s.has_message_times,s.source,s.native_id,s.archived,s.source_revision`
+	const columns = `s.id,s.path,s.cwd,s.title,s.mtime,s.has_message_times,s.source,s.native_id,s.archived,s.source_revision,s.origin`
 	sqlText := `SELECT ` + columns + `,0 FROM sessions s WHERE s.parent_id IS NULL`
 	var args []any
 	if len(terms) > 0 {
@@ -903,7 +912,7 @@ func searchSessionTerms(ctx context.Context, db *sql.DB, terms []string, scope s
 	for rows.Next() {
 		var s session
 		var mtime int64
-		if err := rows.Scan(&s.ID, &s.Path, &s.CWD, &s.Title, &mtime, &s.hasMessageTimes, &s.Source, &s.NativeID, &s.Archived, &s.sourceRevision, &s.hasSubagentMatch); err != nil {
+		if err := rows.Scan(&s.ID, &s.Path, &s.CWD, &s.Title, &mtime, &s.hasMessageTimes, &s.Source, &s.NativeID, &s.Archived, &s.sourceRevision, &s.Origin, &s.hasSubagentMatch); err != nil {
 			return nil, err
 		}
 		s.Modified = time.Unix(0, mtime)

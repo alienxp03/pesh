@@ -226,36 +226,61 @@ func keyHint(t theme, key, label string) string {
 	return t.accent.Render(key) + " " + t.muted.Render(label)
 }
 
+func (m *picker) renderHeader(width int, t theme) string {
+	mode := t.muted.Render("[Normal]")
+	if m.searchMode {
+		mode = t.warn.Reverse(true).Render("[Search]")
+	}
+	leftWidth := width - ansi.StringWidth(mode) - 1
+	name := t.accent.Render("pesh") + " "
+	var tabs []string
+	var active string
+	for _, scope := range []struct {
+		location locationScope
+		label    string
+	}{{scopeFolder, "Folder"}, {scopeRepo, "Repo"}, {scopeGlobal, "Global"}} {
+		if scope.location == m.location {
+			active = t.active.Render("[" + scope.label + "]")
+			tabs = append(tabs, active)
+		} else if scope.location != scopeRepo || m.project.isGit() {
+			tabs = append(tabs, t.muted.Render(scope.label))
+		}
+	}
+	head := name + strings.Join(tabs, " ")
+	if ansi.StringWidth(head) > leftWidth {
+		head = name + active
+	}
+
+	var details []string
+	if m.scope.source == sourcePi {
+		details = append(details, "Pi")
+	} else if m.scope.source == sourceCodex {
+		details = append(details, "Codex")
+	}
+	if m.scope.includeArchive {
+		details = append(details, "+Archived")
+	}
+	if m.location == scopeFolder && m.cwd != "" {
+		details = append(details, line(shortHome(m.cwd)))
+	} else if m.location == scopeRepo && m.project.name != "" {
+		details = append(details, line(m.project.name))
+	}
+	if m.progress.busy && leftWidth-ansi.StringWidth(head) >= 11 {
+		head += "  " + t.warn.Render("Indexing…")
+	}
+	if room := leftWidth - ansi.StringWidth(head) - 2; room >= 4 && len(details) > 0 {
+		head += "  " + t.muted.Render(middleFit(strings.Join(details, " · "), room))
+	}
+	return padded(head, leftWidth) + " " + mode
+}
+
 func (m *picker) render() string {
 	if m.width < 32 || m.height < 13 {
 		return "pesh: enlarge the terminal (Esc quits)"
 	}
 	g := pickerGeometry(m.width, m.height)
 	t := pickerTheme(m.dark)
-	label := "Global"
-	switch m.location {
-	case scopeFolder:
-		label = line(shortHome(m.cwd))
-	case scopeRepo:
-		label = "Repo · " + line(m.project.name)
-	}
-	switch m.scope.source {
-	case sourcePi:
-		label += " · Pi"
-	case sourceCodex:
-		label += " · Codex"
-	}
-	if m.scope.includeArchive {
-		label += " · +Archived"
-	}
-	head := t.accent.Render("pesh") + t.muted.Render(" · ")
-	available := g.width - ansi.StringWidth(head)
-	if m.progress.busy {
-		head += padded(middleFit(label, available-11), available-11) + "  " + t.warn.Render("Indexing…")
-	} else {
-		head += middleFit(label, available)
-	}
-	lines := []string{head}
+	lines := []string{m.renderHeader(g.width, t)}
 	lines = append(lines, panel(t.border, t.muted, "", g.width, 3, []string{m.input.View()})...)
 	lines = append(lines, "")
 	list := m.renderList(g, t)
@@ -271,10 +296,18 @@ func (m *picker) render() string {
 			lines = append(lines, row+" "+preview[i])
 		}
 	}
-	hints := []string{keyHint(t, "/", "search"), keyHint(t, "j/k", "move"), keyHint(t, "?", "help"), keyHint(t, "Tab", "scope"), keyHint(t, "Enter", "resume"), keyHint(t, "y/Y", "copy")}
+	scopeHint := keyHint(t, "⇧Tab/Tab", "scope")
+	enterAction := "resume"
+	if m.switchCommand != "" {
+		enterAction = "switch"
+	}
+	hints := []string{keyHint(t, "/", "search"), scopeHint, keyHint(t, "j/k", "move"), keyHint(t, "?", "help"), keyHint(t, "Enter", enterAction), keyHint(t, "y/Y", "copy")}
 	if m.searchMode {
-		hints = []string{keyHint(t, "Enter", "apply"), keyHint(t, "Esc", "cancel"), keyHint(t, "↑↓", "move"), keyHint(t, "Tab", "scope")}
+		hints = []string{keyHint(t, "Enter", "apply"), keyHint(t, "Esc", "cancel"), scopeHint, keyHint(t, "↑↓", "move")}
 	} else {
+		if m.chdirFile != "" && m.switchCommand == "" {
+			hints = append(hints, keyHint(t, "c", "resume + cd"))
+		}
 		hints = append(hints, keyHint(t, "q/Esc", "quit"), keyHint(t, "s", "source"), keyHint(t, "a", "archives"))
 	}
 	if !m.searchMode && len(m.preview.matches) > 0 {
@@ -302,10 +335,24 @@ func (m *picker) render() string {
 	status := ""
 	if m.err != nil {
 		status = t.warn.Render("Error: " + line(m.err.Error()))
+	} else if m.switching {
+		status = t.accent.Render("Switching…")
 	} else if m.notice != "" {
 		status = t.accent.Render(m.notice)
 	} else if m.progress.err != nil {
 		status = t.warn.Render("Index: " + line(m.progress.err.Error()))
+	} else if !m.pending && len(m.rows) > 0 {
+		row := m.rows[m.cursor]
+		if row.Source == sourceCodex {
+			origin := "Codex · Origin unknown"
+			switch row.Origin {
+			case "app":
+				origin = "Codex app"
+			case "cli":
+				origin = "Codex CLI"
+			}
+			status = t.muted.Render(origin)
+		}
 	}
 	lines = append(lines, fit(status, g.width), fit(footer, g.width))
 	base := " " + strings.Join(lines, "\n ")

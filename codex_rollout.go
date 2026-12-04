@@ -16,8 +16,8 @@ import (
 type codexRolloutHeader struct {
 	Type    string
 	Payload struct {
-		ID, CWD string
-		Source  json.RawMessage
+		ID, CWD, Originator string
+		Source              json.RawMessage
 	}
 }
 
@@ -143,9 +143,14 @@ func readCodexRolloutHeader(path string) (codexThread, error) {
 			return codexThread{}, nil
 		}
 	}
+	var sourceName string
+	if json.Unmarshal(header.Payload.Source, &sourceName) != nil {
+		sourceName = string(header.Payload.Source)
+	}
 	modified := info.ModTime()
 	return codexThread{
-		id: header.Payload.ID, parent: parent, path: path, cwd: filepath.Clean(header.Payload.CWD),
+		origin: codexOrigin(sourceName, header.Payload.Originator),
+		id:     header.Payload.ID, parent: parent, path: path, cwd: filepath.Clean(header.Payload.CWD),
 		recency: modified.UnixMilli(), updated: modified.UnixMilli(), offset: -1, ordinal: -1,
 		stamp: stamp{modified.UnixNano(), info.Size()},
 	}, nil

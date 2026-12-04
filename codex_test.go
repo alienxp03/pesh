@@ -73,7 +73,7 @@ func TestCodexAndPiShareIndex(t *testing.T) {
 	if rows := search("combined question", searchScope{cwd: dir}); len(rows) != 2 || rows[0].Source != sourcePi || rows[1].Source != sourceCodex {
 		t.Fatalf("combined search: %+v", rows)
 	}
-	if rows := search("", searchScope{source: sourceCodex}); len(rows) != 1 || rows[0].Title != "Preferred title" {
+	if rows := search("", searchScope{source: sourceCodex}); len(rows) != 1 || rows[0].Title != "Preferred title" || rows[0].Origin != "cli" {
 		t.Fatalf("Codex filter: %+v", rows)
 	}
 	for _, query := range []string{"", "combined question"} {
@@ -108,6 +108,15 @@ func TestCodexAndPiShareIndex(t *testing.T) {
 	}
 	if err := src.sync(ctx, db, func(bool) { t.Error("unchanged Codex threads were indexed again") }); err != nil {
 		t.Fatal(err)
+	}
+
+	// Desktop threads can be stored with source=vscode. An origin-only
+	// change must also update the existing indexed row and switch payload.
+	execCodexFixture(t, state, `ALTER TABLE threads ADD COLUMN originator TEXT`)
+	execCodexFixture(t, state, `UPDATE threads SET source='vscode',originator='Codex Desktop' WHERE id=?`, codexTestParent)
+	sync()
+	if rows := search("", searchScope{source: sourceCodex}); len(rows) != 1 || rows[0].ID != parent.ID || sessionOutput(rows[0]).Origin != "app" {
+		t.Fatalf("updated Codex origin: %+v", rows)
 	}
 
 	// The history can change at the same display timestamp. Keep native and

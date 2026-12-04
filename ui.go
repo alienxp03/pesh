@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -32,8 +34,19 @@ type previewMsg struct {
 type projectMsg map[string]projectRef
 type sessionIDMsg struct{ path, id string }
 
-type resumeMsg struct{ err error }
+type resumeMsg struct {
+	err error
+	cwd string
+}
 type expireNoticeMsg uint64
+
+type resumeAction uint8
+
+const (
+	resumeNone resumeAction = iota
+	resumeOnly
+	resumeAndChangeDir
+)
 
 type locationScope uint8
 
@@ -64,7 +77,9 @@ type picker struct {
 	requestedRevision             uint64
 	listCancel, previewCancel     context.CancelFunc
 	pending, previewLoading       bool
-	resumeAfterList               bool
+	resumeAfterList               resumeAction
+	chdirFile, switchCommand      string
+	switching                     bool
 	preview                       previewFrame
 	markdown                      *markdownCache
 	projects                      map[string]projectRef
@@ -78,12 +93,14 @@ type picker struct {
 	err                           error
 }
 
-func runUI(ctx context.Context, db *sql.DB, cwd string, global bool, scope searchScope, state *atomic.Pointer[progress]) error {
+func runUI(ctx context.Context, db *sql.DB, cwd string, global bool, scope searchScope, state *atomic.Pointer[progress], switchCommand string) error {
 	input := textinput.New()
 	input.Prompt = "Search  "
 	input.Placeholder = "/ to search names, prompts, and replies"
 	input.CharLimit = 512
 	m := &picker{ctx: ctx, db: db, cwd: cwd, project: resolveProject(cwd), scope: scope, shared: state, progress: *state.Load(), input: input, width: 80, height: 24, dark: true, markdown: &markdownCache{}}
+	m.chdirFile = os.Getenv("PESH_CHDIR_FILE")
+	m.switchCommand = switchCommand
 	if global {
 		m.location = scopeGlobal
 	}
@@ -123,7 +140,7 @@ func (m *picker) loadList(reset bool) tea.Cmd {
 	}
 	if reset {
 		m.pending = true
-		m.resumeAfterList = false
+		m.resumeAfterList = resumeNone
 		m.preview, m.previewLoading = previewFrame{}, false
 		m.cursor, m.listTop = 0, 0
 		m.scroll, m.matchCursor = 0, 0
@@ -243,8 +260,8 @@ func (m *picker) loadSessionID() tea.Cmd {
 	return func() tea.Msg { return sessionIDMsg{path, readSessionID(path)} }
 }
 
-func resumeCommand(s session) tea.Cmd {
-	fail := func(err error) tea.Cmd { return func() tea.Msg { return resumeMsg{err} } }
+func resumeCommand(s session, action resumeAction) tea.Cmd {
+	fail := func(err error) tea.Cmd { return func() tea.Msg { return resumeMsg{err: err} } }
 	name, args, err := resumeInvocation(s)
 	if err != nil {
 		return fail(err)
@@ -255,7 +272,18 @@ func resumeCommand(s session) tea.Cmd {
 	}
 	cmd := exec.Command(path, args...)
 	cmd.Dir = s.CWD
-	return tea.ExecProcess(cmd, func(err error) tea.Msg { return resumeMsg{err} })
+	// The shell handoff belongs to this picker, not to nested pickers.
+	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(entry string) bool {
+		return strings.HasPrefix(entry, "PESH_CHDIR_FILE=")
+	})
+	var cwd string
+	if action == resumeAndChangeDir {
+		cwd, err = filepath.Abs(s.CWD)
+		if err != nil {
+			return fail(err)
+		}
+	}
+	return tea.ExecProcess(cmd, func(err error) tea.Msg { return resumeMsg{err: err, cwd: cwd} })
 }
 
 func resumeInvocation(s session) (string, []string, error) {
@@ -278,7 +306,7 @@ func resumeInvocation(s session) (string, []string, error) {
 }
 
 func (m *picker) enterSearch() tea.Cmd {
-	m.resumeAfterList = false
+	m.resumeAfterList = resumeNone
 	m.searchMode = true
 	m.queryBeforeSearch = m.input.Value()
 	m.input.Placeholder = "Search names, prompts, and replies"
@@ -315,6 +343,35 @@ func (m *picker) copySelected(command bool) tea.Cmd {
 	return copySession(m.ctx, row, m.sessionIDs[row.Path], command)
 }
 
+func (m *picker) resumeSelected(action resumeAction) tea.Cmd {
+	if m.switching {
+		return nil
+	}
+	if action == resumeAndChangeDir && m.switchCommand != "" {
+		m.err = fmt.Errorf("resume and change folder is unavailable in switch mode")
+		return nil
+	}
+	if action == resumeAndChangeDir && m.chdirFile == "" {
+		m.err = fmt.Errorf("changing the shell folder requires the pesh shell wrapper (see README)")
+		return nil
+	}
+	if m.pending {
+		m.resumeAfterList = action
+		return nil
+	}
+	if len(m.rows) > 0 {
+		row := m.rows[m.cursor]
+		if m.switchCommand != "" {
+			m.switching = true
+			m.err = nil
+			ctx, db, command := m.ctx, m.db, m.switchCommand
+			return func() tea.Msg { return switchMsg{switchSession(ctx, db, command, row)} }
+		}
+		return resumeCommand(row, action)
+	}
+	return nil
+}
+
 func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -344,8 +401,8 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.seq != m.listSeq {
 			return m, nil
 		}
-		resume := m.resumeAfterList
-		m.resumeAfterList = false
+		action := m.resumeAfterList
+		m.resumeAfterList = resumeNone
 		if msg.err != nil {
 			m.pending = false
 			m.rows = nil
@@ -363,9 +420,9 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rows = msg.rows
 		m.pending = false
 		m.cursor = max(0, min(m.cursor, len(m.rows)-1))
-		if resume && len(m.rows) > 0 {
+		if action != resumeNone && len(m.rows) > 0 {
 			m.keepSelectionVisible()
-			return m, tea.Batch(m.loadPreview(true), m.loadProjects(), m.loadSessionID(), resumeCommand(m.rows[m.cursor]))
+			return m, tea.Batch(m.loadPreview(true), m.loadProjects(), m.loadSessionID(), m.resumeSelected(action))
 		}
 		for i, s := range m.rows {
 			if s.ID == selected.ID {
@@ -420,10 +477,23 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.notice = ""
 		}
 		return m, nil
+	case switchMsg:
+		m.switching = false
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		return m, tea.Quit
 	case resumeMsg:
 		if msg.err != nil {
 			m.err = msg.err
 			return m, nil
+		}
+		if msg.cwd != "" {
+			if err := os.WriteFile(m.chdirFile, []byte(msg.cwd+"\x00"), 0o600); err != nil {
+				m.err = fmt.Errorf("pass folder to shell: %w", err)
+				return m, nil
+			}
 		}
 		return m, tea.Quit
 	case tea.KeyPressMsg:
@@ -454,6 +524,8 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			case "y", "Y":
 				return m, m.copySelected(key == "Y")
+			case "c":
+				return m, m.resumeSelected(resumeAndChangeDir)
 			case "s":
 				switch m.scope.source {
 				case sourcePi:
@@ -489,11 +561,15 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "ctrl+c":
 			return m, tea.Quit
-		case "tab":
+		case "tab", "shift+tab":
 			switch {
+			case key == "shift+tab" && m.location == scopeGlobal && m.project.isGit():
+				m.location = scopeRepo
+			case key == "shift+tab" && m.location == scopeRepo:
+				m.location = scopeFolder
 			case m.location == scopeGlobal:
 				m.location = scopeFolder
-			case m.location == scopeFolder && m.project.isGit():
+			case key == "tab" && m.location == scopeFolder && m.project.isGit():
 				m.location = scopeRepo
 			default:
 				m.location = scopeGlobal
@@ -509,14 +585,7 @@ func (m *picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.searchMode {
 				return m, m.leaveSearch(true)
 			}
-			if m.pending {
-				m.resumeAfterList = true
-				return m, nil
-			}
-			if len(m.rows) > 0 {
-				return m, resumeCommand(m.rows[m.cursor])
-			}
-			return m, nil
+			return m, m.resumeSelected(resumeOnly)
 		}
 	}
 	if !m.searchMode {

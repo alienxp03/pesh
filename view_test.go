@@ -30,6 +30,38 @@ func TestRenderFitsTerminal(t *testing.T) {
 	}
 }
 
+func TestHeaderShowsActiveScopeAndMode(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		style := pickerTheme(dark)
+		p := &picker{cwd: "/work/checkout", project: projectRef{key: "git:checkout", name: "checkout"}, dark: dark}
+		for _, tc := range []struct {
+			scope         locationScope
+			strip, active string
+		}{
+			{scopeFolder, "[Folder] Repo Global", "[Folder]"},
+			{scopeRepo, "Folder [Repo] Global", "[Repo]"},
+			{scopeGlobal, "Folder Repo [Global]", "[Global]"},
+		} {
+			p.location = tc.scope
+			header := p.renderHeader(80, style)
+			if !strings.Contains(ansi.Strip(header), tc.strip) || !strings.Contains(header, style.active.Render(tc.active)) || !strings.HasSuffix(ansi.Strip(header), "[Normal]") {
+				t.Errorf("dark=%v, scope=%v: %q", dark, tc.scope, header)
+			}
+		}
+		p.searchMode = true
+		p.progress.busy = true
+		header := p.renderHeader(30, style)
+		if got := strings.Fields(ansi.Strip(header)); strings.Join(got, " ") != "pesh [Global] [Search]" || ansi.StringWidth(header) != 30 || !strings.Contains(header, style.warn.Reverse(true).Render("[Search]")) {
+			t.Errorf("dark=%v: compact search header: %q", dark, header)
+		}
+		p.project = projectRef{}
+		header = ansi.Strip(p.renderHeader(80, style))
+		if !strings.Contains(header, "Folder [Global]") || strings.Contains(header, "Repo") || !strings.Contains(header, "Indexing…") {
+			t.Errorf("dark=%v: non-Git header: %q", dark, header)
+		}
+	}
+}
+
 func TestPanelHeadersHaveDistinctBadges(t *testing.T) {
 	for _, dark := range []bool{false, true} {
 		m := &picker{width: 110, height: 26, dark: dark}
