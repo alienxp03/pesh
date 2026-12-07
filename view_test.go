@@ -97,6 +97,32 @@ func TestDetailsFollowSelection(t *testing.T) {
 	}
 }
 
+func TestDetailsShowSelectedSessionSource(t *testing.T) {
+	m := &picker{width: 110, height: 26, rows: []session{
+		{Source: sourceCodex, Origin: "app", NativeID: "desktop-id"},
+		{Source: sourceCodex, Origin: "cli"},
+		{Source: sourceCodex},
+		{Source: sourcePi},
+	}}
+	for i, want := range []string{"Codex Desktop", "Codex CLI", "Codex · Origin unknown", "Pi"} {
+		m.cursor = i
+		got := ansi.Strip(m.render())
+		if !strings.Contains(got, "Source   "+want) || strings.Count(got, want) != 1 {
+			t.Fatalf("expected one Details source %q: %s", want, got)
+		}
+	}
+	m.cursor, m.height = 0, 16 // Smallest Details pane: keep Source and ID visible.
+	got := ansi.Strip(m.render())
+	if !strings.Contains(got, "Source   Codex Desktop") || !strings.Contains(got, "desktop-id") {
+		t.Fatalf("compact Details lost source or ID: %s", got)
+	}
+	m.height = 15
+	got = ansi.Strip(m.render())
+	if strings.Contains(got, "Source   Codex Desktop") || !strings.Contains(got, "Codex Desktop") {
+		t.Fatalf("missing footer fallback without Details: %s", got)
+	}
+}
+
 func TestProjectColorsAndLongNames(t *testing.T) {
 	if got := middleFit("customer-confirmation-email", 13); got != "custom…-email" {
 		t.Fatalf("long project displayed as %q", got)

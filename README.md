@@ -40,7 +40,7 @@ Repo includes subfolders and linked Git worktrees. Global groups sessions by pro
 
 A launcher can set `PESH_SWITCH_COMMAND` to an executable and start `pesh -g --switch`. In this mode, Enter sends one JSON object on stdin, with the same fields as `pesh show` and up to 20 recent messages. The executable runs without a shell. Exit zero to close the picker after switching. On failure, print a short reason to stderr; Pesh stays open and does not resume. The `c` shortcut is disabled in this mode.
 
-Plain `pesh` ignores `PESH_SWITCH_COMMAND` and resumes as usual. The footer shows the selected Codex session’s origin. When known, the JSON includes `origin: "app"` or `origin: "cli"`, which a switch handler can use to choose where to open it.
+Plain `pesh` ignores `PESH_SWITCH_COMMAND` and resumes as usual. The Details pane shows the session source: **Pi**, **Codex Desktop**, or **Codex CLI**. If the Codex origin is unknown, pesh says so. When known, the JSON includes `origin: "app"` or `origin: "cli"`, which a switch handler can use to choose where to open it.
 
 ### Keep the session folder after resume
 

@@ -341,18 +341,8 @@ func (m *picker) render() string {
 		status = t.accent.Render(m.notice)
 	} else if m.progress.err != nil {
 		status = t.warn.Render("Index: " + line(m.progress.err.Error()))
-	} else if !m.pending && len(m.rows) > 0 {
-		row := m.rows[m.cursor]
-		if row.Source == sourceCodex {
-			origin := "Codex · Origin unknown"
-			switch row.Origin {
-			case "app":
-				origin = "Codex app"
-			case "cli":
-				origin = "Codex CLI"
-			}
-			status = t.muted.Render(origin)
-		}
+	} else if g.detailsHeight == 0 && !m.pending && len(m.rows) > 0 && m.rows[m.cursor].Source == sourceCodex {
+		status = t.muted.Render(sessionSourceLabel(m.rows[m.cursor]))
 	}
 	lines = append(lines, fit(status, g.width), fit(footer, g.width))
 	base := " " + strings.Join(lines, "\n ")
@@ -420,6 +410,23 @@ func (m *picker) renderList(g geometry, t theme) []string {
 	return panel(t.border, t.sessions, "Sessions · "+count, g.listWidth, g.listHeight, body)
 }
 
+func sessionSourceLabel(row session) string {
+	switch row.Source {
+	case sourcePi:
+		return "Pi"
+	case sourceCodex:
+		switch row.Origin {
+		case "app":
+			return "Codex Desktop"
+		case "cli":
+			return "Codex CLI"
+		default:
+			return "Codex · Origin unknown"
+		}
+	}
+	return "—"
+}
+
 func (m *picker) renderDetails(g geometry, t theme) []string {
 	room := g.detailsHeight - 2
 	width := g.listWidth - 4
@@ -452,20 +459,23 @@ func (m *picker) renderDetails(g geometry, t theme) []string {
 			id = "—"
 		}
 		// Save the extra row for the ID first, so a UUID fits on most screens.
-		spare := max(0, room-4)
+		spare := max(0, room-5)
 		wrapID := spare > 0 && ansi.StringWidth(id) > available
 		if wrapID {
 			spare--
 		}
-		if room >= 4 {
+		add("Source", sessionSourceLabel(row), false)
+		if room >= 5 {
 			project, ok := m.projects[row.CWD]
 			if !ok {
 				project = folderProject(row.CWD)
 			}
 			add("Project", line(project.name), false)
 		}
-		add("Folder", line(shortHome(row.CWD)), spare > 0)
 		if room >= 3 {
+			add("Folder", line(shortHome(row.CWD)), spare > 0)
+		}
+		if room >= 4 {
 			add("Modified", row.Modified.Format(modifiedTimeFormat), false)
 		}
 		add("ID", id, wrapID)
