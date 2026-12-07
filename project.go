@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,7 +12,7 @@ type projectRef struct{ key, name string }
 
 func (p projectRef) isGit() bool { return strings.HasPrefix(p.key, "git:") }
 
-func repoSessionFolders(ctx context.Context, db *sql.DB, project projectRef) ([]string, error) {
+func repoSessionFolders(ctx context.Context, db indexQueryer, project projectRef) ([]string, error) {
 	rows, err := db.QueryContext(ctx, `SELECT DISTINCT cwd FROM sessions WHERE parent_id IS NULL`)
 	if err != nil {
 		return nil, err

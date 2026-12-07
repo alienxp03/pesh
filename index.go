@@ -20,7 +20,7 @@ import (
 	"unicode/utf8"
 )
 
-const indexVersion = 5
+const indexVersion = 6
 
 // Keep this cache filename generation stable for in-place schema migrations.
 const indexCacheGeneration = 4
@@ -176,6 +176,11 @@ func setupSchema(ctx context.Context, db *sql.DB) error {
 	}
 	if version < 5 {
 		if _, err := conn.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if version < 6 {
+		if _, err := conn.ExecContext(ctx, `CREATE TABLE refreshed_sources (source TEXT PRIMARY KEY) WITHOUT ROWID`); err != nil {
 			return err
 		}
 	}
@@ -662,35 +667,45 @@ func readStamps(ctx context.Context, db *sql.DB) (map[string]indexedFile, error)
 	return known, rows.Err()
 }
 
-func watchIndex(ctx context.Context, db *sql.DB, root, cwd string, codex codexSource, preferCodex bool, report func(progress)) {
-	var revision uint64
+func watchIndex(ctx context.Context, db *sql.DB, path, root, cwd string, codex codexSource, preferCodex bool, report func(progress)) {
+	// Compare data_version on the same connection to notice commits by other
+	// processes, including when this picker skips a refresh.
+	reader, err := db.Conn(ctx)
+	if err != nil {
+		report(progress{err: err})
+		return
+	}
+	defer reader.Close()
+	var dataVersion, revision uint64
 	titlesReady := false
 	for ctx.Err() == nil {
+		var current uint64
+		err := reader.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&current)
+		if err == nil && dataVersion != current {
+			dataVersion = current
+			revision++
+		}
 		notify := func(working bool) {
 			if !working {
 				revision++
 			}
 			report(progress{busy: true, revision: revision})
 		}
-		var titlesErr error
-		if !titlesReady {
-			var shortened bool
-			shortened, titlesErr = compactCachedTitles(ctx, db)
-			titlesReady = titlesErr == nil
-			if shortened {
-				notify(false)
+		lock, lockErr := tryIndexRefresh(path)
+		if lock != nil {
+			var titlesErr error
+			if !titlesReady {
+				var shortened bool
+				shortened, titlesErr = compactCachedTitles(ctx, db)
+				titlesReady = titlesErr == nil
+				if shortened {
+					notify(false)
+				}
 			}
+			err = errors.Join(err, titlesErr, refreshIndex(ctx, db, root, cwd, codex, "", preferCodex, notify))
+			lock.Close()
 		}
-		var piErr, codexErr error
-		if preferCodex {
-			codexErr = codex.sync(ctx, db, notify)
-		}
-		piErr = syncIndex(ctx, db, root, cwd, notify)
-		if !preferCodex {
-			codexErr = codex.sync(ctx, db, notify)
-		}
-		err := errors.Join(titlesErr, piErr, codexErr)
-		report(progress{revision: revision, err: err})
+		report(progress{busy: lock == nil && lockErr == nil, revision: revision, err: errors.Join(err, lockErr)})
 		select {
 		case <-ctx.Done():
 			return
@@ -804,6 +819,7 @@ type searchScope struct {
 	cwd, source                  string
 	includeArchive               bool
 	repoFolders                  []string // nil means there is no repository filter
+	excludedSessions             []string
 	modifiedSince, modifiedUntil time.Time
 	limit                        int
 }
@@ -819,7 +835,11 @@ func searchSessions(ctx context.Context, db *sql.DB, query string, scope searchS
 	return searchSessionTerms(ctx, db, terms, scope)
 }
 
-func searchSessionTerms(ctx context.Context, db *sql.DB, terms []string, scope searchScope) ([]session, error) {
+type indexQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func searchSessionTerms(ctx context.Context, db indexQueryer, terms []string, scope searchScope) ([]session, error) {
 	if scope.repoFolders != nil && len(scope.repoFolders) == 0 {
 		return nil, nil
 	}
@@ -890,6 +910,15 @@ func searchSessionTerms(ctx context.Context, db *sql.DB, terms []string, scope s
 			return nil, err
 		}
 		sqlText += ` AND s.cwd IN (SELECT value FROM json_each(?))`
+		args = append(args, string(encoded))
+	}
+	if len(scope.excludedSessions) > 0 {
+		encoded, err := json.Marshal(scope.excludedSessions)
+		if err != nil {
+			return nil, err
+		}
+		sqlText += ` AND NOT EXISTS (SELECT 1 FROM json_each(?) e
+		 WHERE e.value=s.native_id OR (s.source='pi' AND e.value=s.path))`
 		args = append(args, string(encoded))
 	}
 	limit := scope.limit

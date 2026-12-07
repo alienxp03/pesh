@@ -17,7 +17,7 @@ import (
 	"unicode/utf8"
 )
 
-const searchUsage = "pesh search [--source all|pi|codex] [--cwd DIR] [--repo DIR] [--archived] [--since TIME] [--until TIME] [--limit N] [TERM ...]"
+const searchUsage = "pesh search [--source all|pi|codex] [--cwd DIR] [--repo DIR] [--archived] [--since TIME] [--until TIME] [--limit N] [--exclude-session ID] [--wait] [TERM ...]"
 
 type sessionResult struct {
 	Source   string    `json:"source"`
@@ -34,6 +34,7 @@ type searchResult struct {
 	sessionResult
 	SubagentMatch bool           `json:"subagent_match"`
 	Excerpt       *searchExcerpt `json:"excerpt,omitempty"`
+	MatchRef      string         `json:"match_ref,omitempty"`
 }
 
 type searchExcerpt struct {
@@ -100,6 +101,7 @@ func runSearch(ctx context.Context, args []string, out io.Writer) error {
 	repo := flags.String("repo", "", "restrict results to a Git repository and its linked worktrees")
 	archived := flags.Bool("archived", false, "include archived Codex sessions")
 	limit := flags.Int("limit", defaultSearchLimit, "maximum number of results")
+	wait := flags.Bool("wait", false, "wait to refresh even if a concurrent refresh is running")
 	jsonOutput := flags.Bool("json", true, "write JSON results")
 	now := time.Now()
 	var since, until time.Time
@@ -112,6 +114,14 @@ func runSearch(ctx context.Context, args []string, out io.Writer) error {
 	}
 	flags.Func("since", "include sessions modified at or after TIME", setTime(&since))
 	flags.Func("until", "include sessions modified before TIME", setTime(&until))
+	var excluded []string
+	flags.Func("exclude-session", "omit this session ID or Pi path (repeatable)", func(value string) error {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("expected a session ID or Pi path")
+		}
+		excluded = append(excluded, value)
+		return nil
+	})
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		_, err := fmt.Fprintln(out, "Usage: "+searchUsage+`
 Search local sessions and write a JSON array with the newest matches first.
@@ -119,6 +129,9 @@ Term matches include one excerpt with up to 80 characters on each side.
 All terms must match. Quote a phrase to match it as a unit.
 Provide a term, a folder or repo, or a time bound. Put flags before terms.
 --limit N sets the maximum result count (default 100).
+--exclude-session ID omits a session ID or Pi path. Repeat to omit more.
+--wait always waits to refresh instead of reading the committed index during another refresh.
+Use a result's match_ref with pesh show --around to read nearby messages.
 --cwd DIR matches the exact folder. --repo DIR includes subfolders and linked Git worktrees.
 --since matches sessions modified at or after TIME. --until matches those modified before TIME.
 TIME accepts a UTC date (YYYY-MM-DD), an RFC3339 timestamp, or an age such as 24h or 7d.
@@ -156,6 +169,7 @@ Use the source and ID from a search result in the show command.`)
 	}
 	scope.modifiedSince, scope.modifiedUntil = since, until
 	scope.limit = *limit
+	scope.excludedSessions = excluded
 	if *cwd != "" {
 		scope.cwd, err = filepath.Abs(*cwd)
 		if err != nil {
@@ -185,35 +199,46 @@ Use the source and ID from a search result in the show command.`)
 		}
 	}
 
-	db, err := openCLIIndex(ctx, scope.source, scope.cwd)
+	db, err := openCLIIndex(ctx, scope.source, scope.cwd, !*wait)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	if project.isGit() {
-		scope.repoFolders, err = repoSessionFolders(ctx, db, project)
+		scope.repoFolders, err = repoSessionFolders(ctx, tx, project)
 		if err != nil {
 			return fmt.Errorf("find repository session folders: %w", err)
 		}
 	}
-	rows, err := searchSessionTerms(ctx, db, terms, scope)
+	rows, err := searchSessionTerms(ctx, tx, terms, scope)
 	if err != nil {
 		return err
 	}
-	excerpts, err := searchExcerpts(ctx, db, rows, terms, scope.includeArchive)
+	matches, err := searchExcerpts(ctx, tx, rows, terms, scope.includeArchive)
 	if err != nil {
 		return err
 	}
 	results := make([]searchResult, 0, len(rows))
 	for _, row := range rows {
+		match := matches[row.ID]
 		results = append(results, searchResult{
-			sessionResult: sessionOutput(row), SubagentMatch: row.hasSubagentMatch, Excerpt: excerpts[row.ID],
+			sessionResult: sessionOutput(row), SubagentMatch: row.hasSubagentMatch, Excerpt: match.excerpt, MatchRef: match.ref,
 		})
 	}
 	return json.NewEncoder(out).Encode(results)
 }
 
-func searchExcerpts(ctx context.Context, db *sql.DB, sessions []session, terms []string, includeArchive bool) (map[int64]*searchExcerpt, error) {
+type searchMatch struct {
+	excerpt *searchExcerpt
+	ref     string
+}
+
+func searchExcerpts(ctx context.Context, db indexQueryer, sessions []session, terms []string, includeArchive bool) (map[int64]searchMatch, error) {
 	if len(sessions) == 0 || len(terms) == 0 {
 		return nil, nil
 	}
@@ -236,7 +261,7 @@ func searchExcerpts(ctx context.Context, db *sql.DB, sessions []session, terms [
 	// Prefer conversation text (including child runs), then the message that
 	// matches the most terms. Load text only for the selected rows.
 	rows, err := db.QueryContext(ctx, `WITH candidates AS (
-	 SELECT coalesce(s.parent_id,s.id) AS session_id,m.id AS message_id,m.role,
+	 SELECT coalesce(s.parent_id,s.id) AS session_id,m.id AS message_id,m.role,s.path,s.id AS matched_session,
 	  row_number() OVER (PARTITION BY coalesce(s.parent_id,s.id)
 	   ORDER BY m.role='title',count(*) DESC,m.id) AS position
 	 FROM json_each(?) term CROSS JOIN search CROSS JOIN messages m ON m.id=search.rowid
@@ -245,27 +270,38 @@ func searchExcerpts(ctx context.Context, db *sql.DB, sessions []session, terms [
 	 AND coalesce(s.parent_id,s.id) IN (SELECT value FROM json_each(?))
 	 GROUP BY m.id
 	), picked AS MATERIALIZED (
-	 SELECT session_id,message_id,role FROM candidates WHERE position=1
+	 SELECT session_id,message_id,role,path,matched_session FROM candidates WHERE position=1
 	)
-	SELECT picked.session_id,picked.role,highlight(search,0,?,?)
-	FROM picked CROSS JOIN search ON search.rowid=picked.message_id WHERE search MATCH ?`,
+	SELECT picked.session_id,picked.role,highlight(search,0,?,?),picked.path,
+	 CASE WHEN picked.role IN ('user','assistant') THEN (
+	  SELECT count(*) FROM messages before
+	  WHERE before.session_id=picked.matched_session AND before.id<picked.message_id AND before.role IN ('user','assistant')
+	 ) ELSE -1 END,
+	 CASE WHEN picked.role IN ('user','assistant') THEN m.text ELSE '' END
+	FROM picked CROSS JOIN search ON search.rowid=picked.message_id
+	CROSS JOIN message_text m ON m.id=picked.message_id WHERE search MATCH ?`,
 		string(encodedPhrases), includeArchive, string(encodedIDs), matchOpen, matchClose, strings.Join(phrases, " OR "))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	excerpts := make(map[int64]*searchExcerpt, len(sessions))
+	matches := make(map[int64]searchMatch, len(sessions))
 	for rows.Next() {
 		var id int64
-		var role, marked string
-		if err := rows.Scan(&id, &role, &marked); err != nil {
+		var ordinal int
+		var role, marked, path, messageText string
+		if err := rows.Scan(&id, &role, &marked, &path, &ordinal, &messageText); err != nil {
 			return nil, err
 		}
 		if excerpt := excerptAroundMatch(marked, role); excerpt != nil {
-			excerpts[id] = excerpt
+			match := searchMatch{excerpt: excerpt}
+			if ordinal >= 0 {
+				match.ref = encodeMatchRef(path, ordinal, role, messageText)
+			}
+			matches[id] = match
 		}
 	}
-	return excerpts, rows.Err()
+	return matches, rows.Err()
 }
 
 func excerptAroundMatch(marked, role string) *searchExcerpt {
@@ -287,33 +323,4 @@ func excerptAroundMatch(marked, role string) *searchExcerpt {
 	}
 	start := utf8.RuneCountInString(before)
 	return &searchExcerpt{Role: role, Text: before + match + after, MatchStart: start, MatchEnd: start + utf8.RuneCountInString(match)}
-}
-
-func openCLIIndex(ctx context.Context, source, cwd string) (*sql.DB, error) {
-	root, codex, path, legacy, err := paths()
-	if err != nil {
-		return nil, err
-	}
-	db, err := openUserIndex(ctx, path, legacy)
-	if err != nil {
-		return nil, fmt.Errorf("open search index: %w", err)
-	}
-	if _, err := compactCachedTitles(ctx, db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("maintain search index: %w", err)
-	}
-	notify := func(bool) {}
-	if source != sourceCodex {
-		if err := syncIndex(ctx, db, root, cwd, notify); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("refresh Pi sessions: %w", err)
-		}
-	}
-	if source != sourcePi {
-		if err := codex.sync(ctx, db, notify); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("refresh Codex sessions: %w", err)
-		}
-	}
-	return db, nil
 }

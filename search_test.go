@@ -81,14 +81,50 @@ func TestSearchCommandOutputsMatchesFromSharedIndex(t *testing.T) {
 	if rows[0].Excerpt == nil || *rows[0].Excerpt != wantExcerpt {
 		t.Fatalf("expected an excerpt from before the last 20 messages: %+v", rows[0].Excerpt)
 	}
+	ref := rows[0].MatchRef
+	var contextOutput bytes.Buffer
+	if err := runShow(context.Background(), []string{"--around", ref, "--context", "1"}, &contextOutput); err != nil {
+		t.Fatal(err)
+	}
+	var nearby showResult
+	if err := json.Unmarshal(contextOutput.Bytes(), &nearby); err != nil {
+		t.Fatal(err)
+	}
+	if nearby.ID != codexTestParent || nearby.MatchIndex == nil || *nearby.MatchIndex != 0 ||
+		len(nearby.Messages) != 2 || nearby.Messages[0].Text != wantExcerpt.Text || nearby.Messages[1].Text != "The migration is ready" {
+		t.Fatalf("expected the old match and the next message, got %+v", nearby)
+	}
+	// Reindexing an append can replace all SQLite message IDs.
+	writeCodexRollout(t, activeFile, codexTestParent, dir, "cli", append(events,
+		`{"type":"event_msg","payload":{"type":"agent_message","message":"Later update"}}`)...)
+	if err := os.Chtimes(activeFile, start, start); err != nil {
+		t.Fatal(err)
+	}
+	if refreshed := run("--source", "codex", "shared phrase"); len(refreshed) != 1 || refreshed[0].MatchRef != ref {
+		t.Fatalf("appending messages should not change the match reference: %+v", refreshed)
+	}
 	if rows := run("shared phrase"); len(rows) != 2 {
 		t.Fatalf("combined search should refresh both sources: %+v", rows)
 	}
 	if rows := run("--source", "pi", "--cwd", dir, "shared phrase"); len(rows) != 1 || rows[0].ID != "pi-example" || rows[0].Path != piFile {
 		t.Fatalf("wrong Pi result: %+v", rows)
 	}
-	if rows := run("--archived", "--source", "codex", "shared phrase"); len(rows) != 2 || (!rows[0].Archived && !rows[1].Archived) {
-		t.Fatalf("archived filter did not include the archived Codex result: %+v", rows)
+	archived := run("--archived", "--source", "codex", "shared phrase")
+	if len(archived) != 2 || !archived[0].Archived || archived[0].MatchRef == "" {
+		t.Fatalf("archived filter did not include the archived Codex result: %+v", archived)
+	}
+	contextOutput.Reset()
+	if err := runShow(context.Background(), []string{"--around", archived[0].MatchRef}, &contextOutput); err == nil || contextOutput.Len() != 0 {
+		t.Fatalf("opening an archived match without --archived: %v %q", err, &contextOutput)
+	}
+	if err := runShow(context.Background(), []string{"--archived", "--around", archived[0].MatchRef}, &contextOutput); err != nil {
+		t.Fatal(err)
+	}
+	if rows := run("--limit", "1", "--exclude-session", codexTestParent, "shared phrase"); len(rows) != 1 || rows[0].ID != "pi-example" {
+		t.Fatalf("exclude before applying the result limit: %+v", rows)
+	}
+	if rows := run("--archived", "--exclude-session", codexTestParent, "--exclude-session", piFile, "shared phrase"); len(rows) != 1 || rows[0].ID != codexTestArchive {
+		t.Fatalf("repeat exclusions by ID or Pi path: %+v", rows)
 	}
 	if rows := run("--cwd", filepath.Join(dir, "elsewhere"), "shared phrase"); len(rows) != 0 {
 		t.Fatalf("results escaped the working directory filter: %+v", rows)

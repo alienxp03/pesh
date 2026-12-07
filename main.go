@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 )
 
-var version = "0.1.1"
+var version = "0.2.0"
 
 func paths() (root string, codex codexSource, cache, legacy string, err error) {
 	home, err := os.UserHomeDir()
@@ -116,7 +116,7 @@ func run() error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	db, err := openUserIndex(ctx, cache, legacy)
+	db, err := openPickerIndex(ctx, cache, legacy)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -129,7 +129,7 @@ func run() error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		watchIndex(ctx, db, root, cwd, codex, scope.source == sourceCodex, func(p progress) { state.Store(&p) })
+		watchIndex(ctx, db, cache, root, cwd, codex, scope.source == sourceCodex, func(p progress) { state.Store(&p) })
 	}()
 	defer func() { cancel(); <-done }()
 	return runUI(ctx, db, cwd, *global, scope, &state, switchCommand)

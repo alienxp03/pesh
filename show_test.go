@@ -80,4 +80,59 @@ func TestShowCommandReadsIndexedTranscript(t *testing.T) {
 	if result := run("--source", "pi", piID); result.ID != piID || len(result.Messages) != 1 || result.Messages[0].Text != "Pi question" {
 		t.Fatalf("unexpected Pi transcript from an older cache: %+v", result)
 	}
+	// Simulate the first Pi refresh after a cache upgrade, with a missing
+	// indexed ID but an already indexed transcript.
+	if _, err := db.Exec(`DELETE FROM refreshed_sources WHERE source='pi'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE messages SET sent_at=123 WHERE role='user' AND session_id=(SELECT id FROM sessions WHERE path=?)`, piFile); err != nil {
+		t.Fatal(err)
+	}
+	var excluded bytes.Buffer
+	if err := runSearch(ctx, []string{"--source", "pi", "--exclude-session", piID, "Pi question"}, &excluded); err != nil || excluded.String() != "[]\n" {
+		t.Fatalf("exclude Pi IDs recovered from older cache headers: %v, %s", err, &excluded)
+	}
+	var nativeID string
+	var preserved bool
+	if err := db.QueryRow(`SELECT native_id, EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id AND sent_at=123) FROM sessions WHERE path=?`, piFile).Scan(&nativeID, &preserved); err != nil || nativeID != piID || !preserved {
+		t.Fatalf("backfill should store the native ID without replacing messages: %q %t %v", nativeID, preserved, err)
+	}
+	f, err := os.OpenFile(piFile, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(`{"type":"message","message":{"role":"assistant","content":"New reply"}}` + "\n")
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		t.Fatalf("append to Pi transcript: %v, %v", err, closeErr)
+	}
+	if result := run("--source", "pi", piID, "--last", "1"); len(result.Messages) != 1 || result.Messages[0].Text != "Pi question" {
+		t.Fatalf("known sessions should read the cache by default: %+v", result)
+	}
+	if result := run("--source", "pi", piID, "--refresh", "--last", "1"); len(result.Messages) != 1 || result.Messages[0].Text != "New reply" {
+		t.Fatalf("--refresh should load the latest conversation: %+v", result)
+	}
+}
+
+func TestShowRejectsChangedMatch(t *testing.T) {
+	root, _ := cliTestRoots(t, t.TempDir())
+	file := filepath.Join(root, "session.jsonl")
+	writeSession(t, file, root, "Session", "Original prompt", "Answer")
+	ctx := context.Background()
+	var out bytes.Buffer
+	if err := runSearch(ctx, []string{"--source", "pi", "Original prompt"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var rows []searchResult
+	if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 1 || rows[0].MatchRef == "" {
+		t.Fatalf("expected a match: %v %s", err, &out)
+	}
+	writeSession(t, file, root, "Session", "Rewritten conversation prompt", "Answer")
+	out.Reset()
+	if err := runSearch(ctx, []string{"--source", "pi", "Rewritten conversation prompt"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := runShow(ctx, []string{"--around", rows[0].MatchRef}, &out); err == nil || !strings.Contains(err.Error(), "match changed") || out.Len() > 0 {
+		t.Fatalf("expected a stale reference error: %v %s", err, &out)
+	}
 }

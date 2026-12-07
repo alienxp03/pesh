@@ -71,11 +71,14 @@ Press `c` instead of `Enter`. The shell moves only after Pi or Codex exits succe
 ```sh
 pesh search --repo . --since 7d --limit 10 "database migration" "rollback plan"
 pesh show --source codex ID --last 20
+pesh show --around MATCH_REF --context 3
 ```
 
-Pass the `source` and `id` from a search result to `show`. For Pi, you can also pass the result’s `path`. `show` returns session metadata and a `messages` array in conversation order. The default is the last 20 user and assistant messages. Each message has a `role`, `text`, and UTC `timestamp`. Missing timestamps are `null`.
+Pass the `source` and `id` from a search result to `show`, or use a known ID directly. For Pi, you can also pass the result’s `path`. `show` returns session metadata and a `messages` array in conversation order. The default is the last 20 user and assistant messages. Each message has a `role`, `text`, and UTC `timestamp`. Missing timestamps are `null`. `show` reads known sessions from the cache without refreshing it. Use `--refresh` if you need messages newer than the last index update.
 
-`search` returns the newest matches first as a JSON array. The default limit is 100. All terms must match in the session or its linked subagent runs. Quote multi-word phrases and put flags before terms. Term matches include one `excerpt` with the message `role` and `text`, up to 80 characters before and after the match. Use `match_start` (inclusive) and `match_end` (exclusive) as Unicode character offsets into `text`.
+`search` returns the newest matches first as a JSON array. Each result has a `modified` timestamp. The default limit is 100. All terms must match in the session or its linked subagent runs. Quote multi-word phrases and put flags before terms. Term matches include one `excerpt` with the message `role` and `text`, up to 80 characters before and after the match. Use `match_start` (inclusive) and `match_end` (exclusive) as Unicode character offsets into `text`.
+
+Conversation excerpts also include a top-level `match_ref`. Use `show --around MATCH_REF` to open that message, even when it is in a linked subagent run. `--context N` sets the number of messages on each side (default 3). `match_index` is the zero-based index of the matched message in `messages`. Pass `--archived` to open an archived Codex match. Run the search again if the conversation changed and the reference no longer resolves. Title-only matches have no `match_ref`.
 
 | Search flag | Effect |
 | --- | --- |
@@ -84,6 +87,8 @@ Pass the `source` and `id` from a search result to `show`. For Pi, you can also 
 | `--repo DIR` | Include the Git repo and its linked worktrees |
 | `--since TIME` / `--until TIME` | Filter by modification time. Start is inclusive and end is exclusive. |
 | `--limit N` | Cap the result count |
+| `--exclude-session ID` | Omit a session ID or Pi path. Repeat to omit more. |
+| `--wait` | Wait to refresh, even when another process is refreshing the index. |
 | `--archived` | Include archived Codex sessions. Also works with `show`. |
 
 Time bounds accept UTC dates, RFC3339 timestamps, and ages such as `24h` or `7d`. You can omit search terms when you supply a folder, repo, or time bound. Run `pesh search --help` or `pesh show --help` for syntax.
@@ -100,7 +105,7 @@ This installs `~/.agents/skills/pesh/SKILL.md`. Invoke it with `$pesh`, or ask C
 
 Pi sessions default to `~/.pi/agent/sessions`. Override that with `PI_CODING_AGENT_DIR` or `PI_CODING_AGENT_SESSION_DIR`. Codex history comes from SQLite under `CODEX_HOME` (default `~/.codex`) or `CODEX_SQLITE_HOME`. pesh can read local rollout logs when SQLite history is unavailable or a linked run has no projected text.
 
-Both sources share a local SQLite search cache under `~/Library/Caches/pesh` on macOS or `$XDG_CACHE_HOME/pesh` if set. The cache contains conversation text. The first run builds the index and later runs refresh changed sessions. For Pi, pesh skips tool output and commits the first session before it batches the rest. Picker results may be incomplete while **Indexing…** is visible. `pesh search` waits for the refresh to finish before it returns JSON.
+Both sources share a local SQLite search cache under `~/Library/Caches/pesh` on macOS or `$XDG_CACHE_HOME/pesh` if set. The cache contains conversation text. The first run builds the index and later runs refresh changed sessions. For Pi, pesh skips tool output and commits the first session before it batches the rest. Picker results may be incomplete while **Indexing…** is visible. Only one pesh process refreshes an index at a time. Concurrent searches can read a consistent view of the committed index once each requested source has been indexed. They might not include the latest changes; use `search --wait` when freshness is required.
 
 ## Development
 

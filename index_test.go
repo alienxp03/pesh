@@ -350,8 +350,17 @@ func TestSubagentSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := excerpts[rows[0].ID]; got == nil || got.Role != "assistant" || !strings.HasPrefix(got.Text, "unique result and shared result") {
+	match := excerpts[rows[0].ID]
+	if got := match.excerpt; got == nil || got.Role != "assistant" || !strings.HasPrefix(got.Text, "unique result and shared result") {
 		t.Fatalf("expected a child message excerpt on the parent result: %+v", got)
+	}
+	ref, err := decodeMatchRef(match.ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	context, err := showFromIndex(ctx, db, searchScope{}, "", 0, ref, 1)
+	if err != nil || context.Path != child || context.MatchIndex == nil || *context.MatchIndex != 1 || len(context.Messages) != 2 {
+		t.Fatalf("expected context from the matched child: %+v, %v", context, err)
 	}
 	data := preview(rows[0], "unique result")
 	frame := layoutTranscript(ctx, data, "unique result", 80, pickerTheme(true), nil)
